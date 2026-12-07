@@ -13,8 +13,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
-	"crypto/tls"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -125,7 +126,7 @@ func defaultBinPath() string {
 var authStateBroken string
 
 // appVersion 打在 release notes 和 banner 里，方便确认对方跑的是哪个版本
-const appVersion = "1.1.6"
+const appVersion = "1.2.0"
 
 var (
 	binPath    = env("URNET_BIN", defaultBinPath())
@@ -190,34 +191,71 @@ type Region struct {
 }
 
 type Server struct {
-	opMu sync.Mutex // 串行化 start/stop/switch
+	opMu     sync.Mutex // 串行化 start/stop/switch/switchAccount（锁序：opMu -> hostedMu -> confMu -> mu）
+	hostedMu sync.Mutex // 串行化托管代理创建、测试和清理
+	huntMu   sync.Mutex // 仅保护内存中的半自动筛选状态（禁止在等待期间持有 hostedMu/opMu/confMu）
 
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	done     chan struct{}
-	country  string
-	running  bool
-	ready    bool
-	busy     bool
-	lastErr  string
-	pid      int
-	started  time.Time
-	exitIP   string
-	exitCity string
-	exitCC   string
-	latency  int64
-	probeErr string
-	crashes  int
+	mu                    sync.Mutex
+	cmd                   *exec.Cmd
+	done                  chan struct{}
+	country               string
+	running               bool
+	ready                 bool
+	busy                  bool
+	lastErr               string
+	pid                   int
+	started               time.Time
+	exitIP                string
+	exitCity              string
+	exitCC                string
+	latency               int64
+	probeErr              string
+	crashes               int
+	activeAccountID       string
+	switchEpoch           uint64
+	consecutiveProbeFails int
+	lastProbeReconnectAt  time.Time
+	lastAutoSwitchAt      time.Time
+	autoSwitchHistory     []time.Time
+	ignoreAuthWatchUntil  time.Time
+	probeExitFn           func() (ipInfo, int64, error)
+	probeWg               sync.WaitGroup
 
 	logs *Ring
 
 	rMu       sync.Mutex
 	regions   []Region
 	regionsAt time.Time
+
+	hunt                   *hostedHuntRunner
+	hostedDelayedMinAge    time.Duration
+	hostedRateLimitWindow  time.Duration
+	hostedCheckPause       time.Duration
+	hostedMyIPInfoURL      string
+	hostedHTTPSCheckURL    string
+	hostedDownloadURL      string
+	hostedTestHTTPClientFn func(*url.URL) *http.Client
+
+	httpSrvMu sync.Mutex
+	httpSrv   *http.Server
+
+	upgradeMu            sync.Mutex // 仅保护内存中的在线升级状态（不与 opMu/confMu 嵌套）
+	upgrade              UpgradeState
+	upgradeHTTPClient    *http.Client
+	upgradeWebBase       string
+	upgradeGOOS          string
+	upgradeGOARCH        string
+	upgradeTargetBin     string
+	upgradeSmokeCheckFn  func(string) error
+	upgradeInstallFn     func(string, string, bool, func()) (string, error)
+	upgradeRestartFn     func(string, string) error
+	upgradeSkipStopProxy bool
 }
 
 func NewServer() *Server {
-	return &Server{logs: NewRing(400)}
+	s := &Server{logs: NewRing(400)}
+	s.initUpgradeState()
+	return s
 }
 
 type savedConf struct {
@@ -226,10 +264,21 @@ type savedConf struct {
 	PassHash   string `json:"passHash,omitempty"`
 	PublicHost string `json:"publicHost,omitempty"`
 	SocksPass  string `json:"socksPass,omitempty"`
-	// 可选：记住账号密码用于自动续期（明文，文件 0600）
-	UserAuth string `json:"userAuth,omitempty"`
-	Password string `json:"password,omitempty"`
+	// 遗留单账号字段：首次迁移后会迁入 Accounts，并在设置面板密码后静态加密
+	UserAuth                string                        `json:"userAuth,omitempty"`
+	Password                string                        `json:"password,omitempty"`
+	HostedProxy             hostedProxyState              `json:"hostedProxy,omitempty"`
+	HostedCreateTimes       []time.Time                   `json:"hostedCreateTimes,omitempty"`
+	ActiveAccountID         string                        `json:"activeAccountId,omitempty"`
+	Accounts                []Account                     `json:"accounts,omitempty"`
+	AutoSwitch              AutoSwitchPolicy              `json:"autoSwitch,omitempty"`
+	AutoSwitchConfigured    bool                          `json:"autoSwitchConfigured,omitempty"`
+	HostedByAccount         map[string]hostedAccountState `json:"hostedByAccount,omitempty"`
+	UpgradePolicy           UpgradePolicy                 `json:"upgradePolicy,omitempty"`
+	UpgradePolicyConfigured bool                          `json:"upgradePolicyConfigured,omitempty"`
 }
+
+var confMu sync.Mutex
 
 // 老版本代码里写死的 SOCKS5 密码。只在升级已有的旧配置时沿用，
 // 保证之前导入到客户端的节点不失效；新装用户一律随机生成。
@@ -246,23 +295,27 @@ func socksPassword() string {
 		return v
 	}
 	socksPassOnce.Do(func() {
-		c := loadConf()
-		if c.SocksPass != "" {
+		_ = updateConf(func(c *savedConf) error {
+			if c.SocksPass != "" {
+				socksPassVal = c.SocksPass
+				return nil
+			}
+			if c.PassHash != "" || c.Salt != "" {
+				c.SocksPass = legacySocksPass
+			} else {
+				c.SocksPass = randomPassword(14)
+			}
 			socksPassVal = c.SocksPass
-			return
+			return nil
+		})
+		if socksPassVal == "" {
+			socksPassVal = legacySocksPass
 		}
-		if c.PassHash != "" || c.Salt != "" {
-			c.SocksPass = legacySocksPass
-		} else {
-			c.SocksPass = randomPassword(14)
-		}
-		saveConf(c)
-		socksPassVal = c.SocksPass
 	})
 	return socksPassVal
 }
 
-func loadConf() savedConf {
+func loadConfLocked() savedConf {
 	// 老版本把配置写在开发目录，发现旧文件就搬过来（密码等设置不丢）。
 	// 只在用默认路径时迁移，避免把旧配置误灌进用户自己指定的 URNETD_CONF。
 	if confFile == defaultConfPath() {
@@ -271,7 +324,7 @@ func loadConf() savedConf {
 				if b, err := os.ReadFile(legacy); err == nil {
 					var c savedConf
 					if json.Unmarshal(b, &c) == nil {
-						saveConf(c)
+						_ = saveConfLocked(c)
 						return c
 					}
 				}
@@ -285,19 +338,49 @@ func loadConf() savedConf {
 	return c
 }
 
-func saveConf(c savedConf) error {
+func saveConfLocked(c savedConf) error {
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(confFile), 0o755); err != nil {
+	dir := filepath.Dir(confFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	// 含口令哈希，只给属主读写
-	if err := os.WriteFile(confFile, b, 0o600); err != nil {
+	_ = os.Chmod(dir, 0o700)
+	// 含口令哈希与账号凭据，临时文件原子写入并只给属主读写
+	tmp := confFile + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0o600)
+	if err := os.Rename(tmp, confFile); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Chmod(confFile, 0o600)
+}
+
+func loadConf() savedConf {
+	confMu.Lock()
+	defer confMu.Unlock()
+	return loadConfLocked()
+}
+
+func saveConf(c savedConf) error {
+	confMu.Lock()
+	defer confMu.Unlock()
+	return saveConfLocked(c)
+}
+
+func updateConf(fn func(*savedConf) error) error {
+	confMu.Lock()
+	defer confMu.Unlock()
+	c := loadConfLocked()
+	if err := fn(&c); err != nil {
+		return err
+	}
+	return saveConfLocked(c)
 }
 
 // 出口选择里「让网络挑最好的」用这个哨兵值存盘；展示时翻成中文
@@ -341,9 +424,10 @@ func loadCountry() string {
 
 // saveCountry 必须是读-改-写：早先直接覆盖整个结构体会把口令字段冲掉
 func saveCountry(country string) {
-	c := loadConf()
-	c.Country = country
-	saveConf(c)
+	_ = updateConf(func(c *savedConf) error {
+		c.Country = country
+		return nil
+	})
 }
 
 // ---------- 端口与地址工具 ----------
@@ -429,7 +513,7 @@ func lanAddrs() (primary string, all []string) {
 // ---------- JWT ----------
 
 func jwtDaysLeft() int {
-	tok, err := readByJwt(authState)
+	tok, err := readByJwt(NewServer().activeAccountAuthPath())
 	if err != nil {
 		return -1
 	}
@@ -525,36 +609,119 @@ type ipInfo struct {
 	Country string `json:"country"`
 }
 
-func probeExit() (ipInfo, int64, error) {
-	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))
-	tr := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			h, p, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			pn, _ := strconv.Atoi(p)
-			return socks5Dial(proxyAddr, socksUser, socksPassword(), h, pn, 10*time.Second)
-		},
-		TLSClientConfig: &tls.Config{ServerName: "ipinfo.io"},
-	}
-	client := &http.Client{Transport: tr, Timeout: 25 * time.Second}
+type probeEndpoint struct {
+	URL    string
+	Format string // "bringyour" | "ipinfo" | "ipify"
+}
+
+var defaultProbeEndpoints = []probeEndpoint{
+	{URL: "https://api.bringyour.com/my-ip-info", Format: "bringyour"},
+	{URL: "https://ipinfo.io/json", Format: "ipinfo"},
+	{URL: "https://api.ipify.org?format=json", Format: "ipify"},
+}
+
+var (
+	probeExitEndpoints   = defaultProbeEndpoints
+	probeExitTransportFn func() http.RoundTripper
+)
+
+func probeSingleEndpoint(client *http.Client, ep probeEndpoint) (ipInfo, int64, error) {
 	start := time.Now()
-	resp, err := client.Get("https://ipinfo.io/json")
+	resp, err := client.Get(ep.URL)
 	if err != nil {
-		return ipInfo{}, 0, err
+		return ipInfo{}, 0, fmt.Errorf("%s: %w", ep.Format, err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return ipInfo{}, 0, fmt.Errorf("%s: HTTP %d", ep.Format, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
 	if err != nil {
-		return ipInfo{}, 0, err
+		return ipInfo{}, 0, fmt.Errorf("%s: %w", ep.Format, err)
 	}
 	var info ipInfo
-	if err := json.Unmarshal(body, &info); err != nil {
-		return ipInfo{}, 0, err
+	switch ep.Format {
+	case "bringyour":
+		var data struct {
+			Info struct {
+				IP       string `json:"ip"`
+				Location struct {
+					City    string `json:"city"`
+					Country struct {
+						Code string `json:"code"`
+						Name string `json:"name"`
+					} `json:"country"`
+				} `json:"location"`
+			} `json:"info"`
+		}
+		if err := json.Unmarshal(body, &data); err != nil {
+			return ipInfo{}, 0, fmt.Errorf("%s: %w", ep.Format, err)
+		}
+		info.IP = strings.TrimSpace(data.Info.IP)
+		info.City = strings.TrimSpace(data.Info.Location.City)
+		info.Country = strings.TrimSpace(data.Info.Location.Country.Name)
+		if info.Country == "" {
+			info.Country = strings.TrimSpace(data.Info.Location.Country.Code)
+		}
+	case "ipify":
+		var data struct {
+			IP string `json:"ip"`
+		}
+		if err := json.Unmarshal(body, &data); err != nil {
+			return ipInfo{}, 0, fmt.Errorf("%s: %w", ep.Format, err)
+		}
+		info.IP = strings.TrimSpace(data.IP)
+	default:
+		if err := json.Unmarshal(body, &info); err != nil {
+			return ipInfo{}, 0, fmt.Errorf("%s: %w", ep.Format, err)
+		}
+		info.IP = strings.TrimSpace(info.IP)
+		info.City = strings.TrimSpace(info.City)
+		info.Country = strings.TrimSpace(info.Country)
+	}
+	if info.IP == "" {
+		return ipInfo{}, 0, fmt.Errorf("%s: empty ip", ep.Format)
 	}
 	return info, time.Since(start).Milliseconds(), nil
+}
+
+func probeExit() (ipInfo, int64, error) {
+	var tr http.RoundTripper
+	if probeExitTransportFn != nil {
+		tr = probeExitTransportFn()
+	} else {
+		proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))
+		tr = &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				h, p, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				pn, _ := strconv.Atoi(p)
+				return socks5Dial(proxyAddr, socksUser, socksPassword(), h, pn, 10*time.Second)
+			},
+		}
+	}
+	client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
+	endpoints := probeExitEndpoints
+	if len(endpoints) == 0 {
+		endpoints = defaultProbeEndpoints
+	}
+
+	var errs []string
+	for _, ep := range endpoints {
+		info, ms, err := probeSingleEndpoint(client, ep)
+		if err == nil {
+			return info, ms, nil
+		}
+		errs = append(errs, err.Error())
+	}
+	if len(errs) == 0 {
+		return ipInfo{}, 0, errors.New("未配置出口探测源")
+	}
+	return ipInfo{}, 0, errors.New(strings.Join(errs, "; "))
 }
 
 // ---------- 进程管理 ----------
@@ -585,17 +752,18 @@ func (s *Server) startLocked(country string) error {
 	if _, err := os.Stat(binPath); err != nil {
 		return fmt.Errorf("找不到 socksproxy: %s%s\n把 socksproxy 放到 urnetd 旁边（同一目录），或用 URNET_BIN 指定", binPath, binSearchHint())
 	}
-	if authStateBroken != "" {
+	activeAuth := s.activeAccountAuthPath()
+	if authStateBroken != "" && activeAuth == authState {
 		return fmt.Errorf("凭据文件读不了（%s）。\n"+
 			"macOS 不让读另一个 App 容器里的文件，代理没法启动。解决办法：\n"+
 			"  1) Finder 里按 Cmd+Shift+G，打开 %s\n"+
 			"     把 .auth_state 复制到 %s\n"+
 			"  2) 或者给 URnetwork Console 开「完全磁盘访问」后重启 App\n"+
 			"  3) 也可以在面板「节点 → 换凭据」用一次性授权码登录",
-			authStateBroken, filepath.Dir(authState), filepath.Join(filepath.Dir(confFile), "auth_state"))
+			authStateBroken, filepath.Dir(activeAuth), filepath.Join(filepath.Dir(confFile), "auth_state"))
 	}
-	if _, err := os.Stat(authState); err != nil {
-		return fmt.Errorf("找不到 auth_state: %s\n%s", authState, authStateHint())
+	if _, err := os.Stat(activeAuth); err != nil {
+		return fmt.Errorf("找不到 auth_state: %s\n%s", activeAuth, authStateHint())
 	}
 	if portBusy(proxyPort) {
 		s.note("[urnetd] 端口 " + strconv.Itoa(proxyPort) + " 被占用，尝试清理旧进程")
@@ -606,7 +774,7 @@ func (s *Server) startLocked(country string) error {
 	}
 
 	args := []string{
-		"--auth-state", authState,
+		"--auth-state", activeAuth,
 		"--addr", fmt.Sprintf("0.0.0.0:%d", proxyPort),
 		"--socks-user", socksUser,
 		"--socks-password", socksPassword(),
@@ -636,20 +804,30 @@ func (s *Server) startLocked(country string) error {
 
 	readyCh := make(chan struct{})
 	go s.pump(pr, readyCh)
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
 
 	select {
 	case <-readyCh:
+	case err := <-waitCh:
+		pr.Close()
+		if err != nil {
+			return fmt.Errorf("socksproxy 在启动完成前退出（%v）%s", err, s.tailLog(12))
+		}
+		return fmt.Errorf("socksproxy 在启动完成前退出%s", s.tailLog(12))
 	case <-time.After(25 * time.Second):
 		stopProc(cmd, true)
 		pr.Close()
-		// 不能 Wait：子进程要是卡在内核 open() 里，Wait 会跟着一起挂住
-		return errors.New("启动超时，socksproxy 没有任何输出。\n" +
-			"最常见的原因是 macOS 不让读 URnetwork App 的凭据文件（跨 App 容器权限，open 会一直卡住）。\n" +
+		logs := s.tailLog(8)
+		if strings.Contains(logs, "get locations failed") || strings.Contains(logs, "err=EOF") {
+			return errors.New("启动超时：socksproxy 已读到凭据，但启动阶段请求 URnetwork API 失败（日志含 EOF）。请先检查网络/DNS/VPN/防火墙是否能访问 api.bringyour.com；这不是 auth_state 文件权限错误。" + logs)
+		}
+		return errors.New("启动超时，socksproxy 在 25 秒内没有报告监听状态。若没有 API 错误输出，macOS 跨 App 容器权限可能导致读取 auth_state 卡住。\n" +
 			"解决办法（选一个）：\n" +
 			"  1) 把下面这个文件复制到 " + filepath.Join(filepath.Dir(confFile), "auth_state") + "，再重启 App：\n" +
 			"     " + authState + "\n" +
 			"  2) 系统设置 → 隐私与安全性 → 完全磁盘访问，把 URnetwork Console 加进去并勾选\n" +
-			"  3) 面板「节点 → 换凭据」里用一次性授权码登录" + s.tailLog(8))
+			"  3) 面板「节点 → 换凭据」里用一次性授权码登录" + logs)
 	}
 
 	done := make(chan struct{})
@@ -663,6 +841,17 @@ func (s *Server) startLocked(country string) error {
 	s.started = time.Now()
 	s.exitIP, s.exitCity, s.exitCC, s.latency = "", "", "", 0
 	s.lastErr = ""
+	s.consecutiveProbeFails = 0
+	if s.activeAccountID == "" {
+		s.mu.Unlock()
+		c := loadConf()
+		s.mu.Lock()
+		if s.activeAccountID == "" {
+			s.activeAccountID = c.ActiveAccountID
+		}
+	}
+	epoch := s.switchEpoch
+	acctID := s.activeAccountID
 	s.mu.Unlock()
 
 	saveCountry(country)
@@ -670,55 +859,53 @@ func (s *Server) startLocked(country string) error {
 
 	// 唯一的 Wait 点：进程退出后释放管道并更新状态
 	go func() {
-		cmd.Wait()
+		<-waitCh
 		pr.Close()
-
-		s.mu.Lock()
-		unexpected := s.cmd == cmd
-		if unexpected {
-			s.running = false
-			s.ready = false
-			s.pid = 0
-			s.crashes++
-			s.lastErr = "代理进程意外退出"
-		}
-		country := s.country
-		crashes := s.crashes
-		s.mu.Unlock()
 		close(done)
-
-		// 非用户主动停止的情况：自动重试，最多 3 次，避免静默断网
-		if unexpected && crashes <= 3 {
-			s.note("[urnetd] 进程意外退出，8 秒后自动重启（第 " + strconv.Itoa(crashes) + " 次）")
-			go func() {
-				time.Sleep(8 * time.Second)
-				s.mu.Lock()
-				stillDown := !s.running && !s.busy
-				s.mu.Unlock()
-				if stillDown {
-					s.switchTo(country)
-				}
-			}()
-		} else if unexpected {
-			s.note("[urnetd] 连续失败 3 次，停止重试")
-			s.mu.Lock()
-			s.lastErr = "连续启动失败，请检查凭据是否过期"
-			s.mu.Unlock()
-		}
+		s.handleProxyExit(cmd, epoch, acctID, country)
 	}()
 
-	go s.refreshExit()
+	s.probeWg.Add(1)
+	go func() {
+		defer s.probeWg.Done()
+		s.refreshExit()
+	}()
 	return nil
 }
 
 func (s *Server) refreshExit() {
-	info, ms, err := probeExit()
+	probeFn := s.probeExitFn
+	if probeFn == nil {
+		probeFn = probeExit
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	epochBefore := s.switchEpoch
+	s.mu.Unlock()
+
+	info, ms, err := probeFn()
+	var thresholdAcct string
+	var failCount int
+
+	s.mu.Lock()
+	if s.switchEpoch != epochBefore {
+		s.mu.Unlock()
+		return
+	}
 	if err != nil {
 		// 探测失败只是暂时现象（建连中、切换中），不写进 lastErr，
 		// 否则界面上会一直挂着一条已经过期的错误。
 		s.probeErr = err.Error()
+		if s.running && s.ready && !s.busy {
+			s.consecutiveProbeFails++
+			failCount = s.consecutiveProbeFails
+			thresholdAcct = s.activeAccountID
+		}
+		s.mu.Unlock()
+
+		policy := normalizePolicy(loadConf().AutoSwitch, loadConf().AutoSwitchConfigured)
+		if thresholdAcct != "" && policy.Enabled && failCount >= policy.ProbeFailThreshold {
+			go s.handleProbeThreshold(thresholdAcct, failCount)
+		}
 		return
 	}
 	s.exitIP = info.IP
@@ -727,6 +914,13 @@ func (s *Server) refreshExit() {
 	s.latency = ms
 	s.probeErr = ""
 	s.lastErr = ""
+	s.consecutiveProbeFails = 0
+	acctID := s.activeAccountID
+	s.mu.Unlock()
+
+	if acctID != "" {
+		s.clearAccountTransientHealth(acctID)
+	}
 }
 
 func (s *Server) stopLocked() {
@@ -810,22 +1004,19 @@ func (s *Server) loadRegions(force bool) ([]Region, error) {
 	}
 	s.rMu.Unlock()
 
-	b, err := os.ReadFile(authState)
-	if err != nil {
-		return nil, fmt.Errorf("读 auth_state 失败: %w", err)
-	}
-	var st struct {
-		ByJwt string `json:"by_jwt"`
-	}
-	if json.Unmarshal(b, &st) != nil || st.ByJwt == "" {
-		return nil, errors.New("auth_state 里没有 by_jwt")
-	}
-
-	req, _ := http.NewRequest("GET", "https://api.bringyour.com/network/provider-locations", nil)
-	req.Header.Set("Authorization", "Bearer "+st.ByJwt)
-	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
+	acctID, tok, _, err := s.activeAccountAndToken()
 	if err != nil {
 		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, apiBaseURL()+"/network/provider-locations", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
+	if err != nil {
+		return nil, classifyNetworkError(err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -836,9 +1027,36 @@ func (s *Server) loadRegions(force bool) ([]Region, error) {
 			Name  string `json:"name"`
 			Count int    `json:"provider_count"`
 		} `json:"locations"`
+		Error *struct {
+			Message             string `json:"message"`
+			ClientLimitExceeded bool   `json:"client_limit_exceeded"`
+			UpgradeRequired     bool   `json:"upgrade_required"`
+		} `json:"error"`
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = json.Unmarshal(body, &payload)
+		msg := ""
+		var cl, ur bool
+		if payload.Error != nil {
+			msg = payload.Error.Message
+			cl = payload.Error.ClientLimitExceeded
+			ur = payload.Error.UpgradeRequired
+		}
+		ae := classifyHTTPAPIError(resp.StatusCode, msg, cl, ur)
+		if ae.Kind == errKindAuthInvalid || ae.Kind == errKindBanned || ae.Kind == errKindRateLimited {
+			go s.maybeAutoSwitch(acctID, "load_regions_"+ae.Kind, ae.Kind)
+		}
+		return nil, ae
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, err
+	}
+	if payload.Error != nil && payload.Error.Message != "" {
+		ae := classifyHTTPAPIError(resp.StatusCode, payload.Error.Message, payload.Error.ClientLimitExceeded, payload.Error.UpgradeRequired)
+		if ae.Kind == errKindAuthInvalid || ae.Kind == errKindBanned || ae.Kind == errKindRateLimited {
+			go s.maybeAutoSwitch(acctID, "load_regions_"+ae.Kind, ae.Kind)
+		}
+		return nil, ae
 	}
 	var out []Region
 	for _, l := range payload.Locations {
@@ -881,31 +1099,54 @@ func (s *Server) nodeURI(host string) string {
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	primary, addrs := lanAddrs()
+	conf := loadConf()
+	activeID := conf.ActiveAccountID
+	activeAlias := ""
+	if idx := findAccountIndex(conf.Accounts, activeID); idx >= 0 {
+		activeAlias = conf.Accounts[idx].Alias
+	}
+	activeAuth := s.activeAccountAuthPath()
+	days := -1
+	if tok, err := readByJwt(activeAuth); err == nil {
+		if info, err := decodeJwt(tok); err == nil {
+			days = info.DaysLeft
+		}
+	}
+	policy := normalizePolicy(conf.AutoSwitch, conf.AutoSwitchConfigured)
+	upg := s.getUpgradeSnapshot()
+
 	s.mu.Lock()
 	state := map[string]any{
-		"country":       countryLabel(s.country),
-		"best":          isBestPick(s.country),
-		"bestSupported": supportsBestAvailable(),
-		"authState":     authState,
-		"authLocal":     filepath.Join(filepath.Dir(confFile), "auth_state"),
-		"running":       s.running,
-		"ready":         s.ready,
-		"busy":          s.busy,
-		"pid":           s.pid,
-		"port":          proxyPort,
-		"exitIp":        s.exitIP,
-		"exitCity":      s.exitCity,
-		"exitCC":        s.exitCC,
-		"latencyMs":     s.latency,
-		"lastErr":       s.lastErr,
-		"probeErr":      s.probeErr,
-		"primary":       primary,
-		"addrs":         addrs,
-		"jwtDays":       jwtDaysLeft(),
-		"canPush":       supportsAppImport(),
-		"platform":      platformName(),
-		"publicHost":    loadConf().PublicHost,
-		"nodeHost":      nodeHostFrom(""),
+		"version":           appVersion,
+		"hasUpdate":         upg.HasUpdate,
+		"latestVersion":     upg.LatestVersion,
+		"country":           countryLabel(s.country),
+		"best":              isBestPick(s.country),
+		"bestSupported":     supportsBestAvailable(),
+		"authState":         activeAuth,
+		"authLocal":         filepath.Join(filepath.Dir(confFile), "auth_state"),
+		"activeAccountId":   activeID,
+		"activeAccount":     activeAlias,
+		"accountCount":      len(conf.Accounts),
+		"autoSwitchEnabled": policy.Enabled,
+		"running":           s.running,
+		"ready":             s.ready,
+		"busy":              s.busy,
+		"pid":               s.pid,
+		"port":              proxyPort,
+		"exitIp":            s.exitIP,
+		"exitCity":          s.exitCity,
+		"exitCC":            s.exitCC,
+		"latencyMs":         s.latency,
+		"lastErr":           s.lastErr,
+		"probeErr":          s.probeErr,
+		"primary":           primary,
+		"addrs":             addrs,
+		"jwtDays":           days,
+		"canPush":           supportsAppImport(),
+		"platform":          platformName(),
+		"publicHost":        conf.PublicHost,
+		"nodeHost":          nodeHostFrom(""),
 	}
 	if !s.started.IsZero() {
 		state["uptimeSec"] = int(time.Since(s.started).Seconds())
@@ -956,10 +1197,29 @@ func (s *Server) handleSwitch(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "started": body.Country})
 }
 
-func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+func (s *Server) Stop() {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.stopLocked()
+}
+
+func (s *Server) setHTTPServer(srv *http.Server) {
+	s.httpSrvMu.Lock()
+	s.httpSrv = srv
+	s.httpSrvMu.Unlock()
+}
+
+func (s *Server) closeHTTP() {
+	s.httpSrvMu.Lock()
+	srv := s.httpSrv
+	s.httpSrvMu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+}
+
+func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+	s.Stop()
 	json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
@@ -1070,9 +1330,10 @@ func (s *Server) handlePublicHost(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"error": "不是合法的 IP 或域名"})
 			return
 		}
-		c := loadConf()
-		c.PublicHost = h
-		if err := saveConf(c); err != nil {
+		if err := updateConf(func(c *savedConf) error {
+			c.PublicHost = h
+			return nil
+		}); err != nil {
 			w.WriteHeader(500)
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
@@ -1147,14 +1408,9 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"error": "没有识别到 JWT，请粘贴完整 token 或 .auth_state 内容"})
 			return
 		}
-		info, err := decodeJwt(jwt)
+		info, err := s.syncActiveCredentialFromAPI("import", jwt, "", "", false, false)
 		if err != nil {
 			w.WriteHeader(400)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
-		}
-		if err := writeByJwt(authState, jwt); err != nil {
-			w.WriteHeader(500)
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
@@ -1178,10 +1434,17 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, tok, err := tokenStatus()
+	activePath := s.activeAccountAuthPath()
+	info, tok, err := tokenStatusForPath(activePath)
 	c := loadConf()
+	hasCred := c.UserAuth != ""
+	uaDisplay := maskUserAuth(c.UserAuth)
+	if idx := findAccountIndex(c.Accounts, c.ActiveAccountID); idx >= 0 {
+		hasCred = c.Accounts[idx].UserAuth != "" && c.Accounts[idx].Password != ""
+		uaDisplay = maskUserAuth(c.Accounts[idx].UserAuth)
+	}
 	if err != nil {
-		json.NewEncoder(w).Encode(map[string]any{"valid": false, "error": err.Error(), "path": authState, "hasCred": c.UserAuth != ""})
+		json.NewEncoder(w).Encode(map[string]any{"valid": false, "error": err.Error(), "path": activePath, "hasCred": hasCred})
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]any{
@@ -1190,9 +1453,9 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		"daysLeft":  info.DaysLeft,
 		"network":   info.NetworkName,
 		"finger":    fingerprint(tok),
-		"path":      authState,
-		"hasCred":   c.UserAuth != "",
-		"userAuth":  c.UserAuth,
+		"path":      activePath,
+		"hasCred":   hasCred,
+		"userAuth":  uaDisplay,
 	})
 }
 
@@ -1210,20 +1473,15 @@ func (s *Server) handleAuthCode(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": "参数错误"})
 		return
 	}
-	jwt, err := loginWithAuthCode(body.Code)
+	jwt, err := authCodeLoginFn(body.Code)
 	if err != nil {
 		s.note("[urnetd] 授权码登录失败: " + err.Error())
 		w.WriteHeader(400)
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
-	info, err := decodeJwt(jwt)
+	info, err := s.syncActiveCredentialFromAPI("auth_code", jwt, "", "", false, false)
 	if err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	if err := writeByJwt(authState, jwt); err != nil {
 		w.WriteHeader(500)
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
@@ -1266,35 +1524,18 @@ func (s *Server) handleLoginCred(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": "账号和密码都要填"})
 		return
 	}
-	jwt, network, err := loginWithPassword(body.UserAuth, body.Password)
+	jwt, network, err := passwordLoginFn(body.UserAuth, body.Password)
 	if err != nil {
 		s.note("[urnetd] 账号密码登录失败: " + err.Error())
 		w.WriteHeader(400)
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
-	info, err := decodeJwt(jwt)
+	info, err := s.syncActiveCredentialFromAPI("password", jwt, body.UserAuth, body.Password, body.Remember, true)
 	if err != nil {
 		w.WriteHeader(500)
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
-	}
-	if err := writeByJwt(authState, jwt); err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	if body.Remember {
-		c := loadConf()
-		c.UserAuth = body.UserAuth
-		c.Password = body.Password
-		saveConf(c)
-	} else {
-		c := loadConf()
-		if c.UserAuth != "" || c.Password != "" {
-			c.UserAuth, c.Password = "", ""
-			saveConf(c)
-		}
 	}
 	s.mu.Lock()
 	country := s.country
@@ -1326,6 +1567,7 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	s.note("[urnetd] 收到退出请求，正在停止")
 	go func() {
 		time.Sleep(200 * time.Millisecond)
+		s.stopHostedHunt()
 		s.opMu.Lock()
 		s.stopLocked()
 		s.opMu.Unlock()
@@ -1342,10 +1584,109 @@ func yamlQuote(s string) string {
 	return `"` + s + `"`
 }
 
-// clashYAML 生成只含一个节点的最小可用配置。
-// 故意不写 mixed-port 等端口字段：Clash Verge 会用自己设置里的端口覆盖，
-// 写死反而容易和用户已有配置打架。
-func (s *Server) clashYAML(host string) string {
+//go:embed assets/mihomo_rules.yaml.gz
+var mihomoRulesGZ []byte
+
+var (
+	mihomoRulesOnce sync.Once
+	mihomoRulesText string
+	mihomoRulesErr  error
+	mihomoRulesFn   = loadMihomoRules
+)
+
+func decompressMihomoRules(gz []byte) (string, error) {
+	r, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func loadMihomoRules() (string, error) {
+	mihomoRulesOnce.Do(func() {
+		mihomoRulesText, mihomoRulesErr = decompressMihomoRules(mihomoRulesGZ)
+	})
+	return mihomoRulesText, mihomoRulesErr
+}
+
+func mihomoClientHeader(client string) string {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "clash":
+		return "# Client: Clash Verge Rev"
+	case "flclash":
+		return "# Client: FlClash"
+	default:
+		return "# Client: Mihomo (Clash Verge Rev / FlClash)"
+	}
+}
+
+// renderMihomoConfig 生成统一基础模板（头部注释 + Mihomo DNS/通用配置 + 节点 + Proxy 组 + 内置 7.6 万条规则）。
+func renderMihomoConfig(client, subtitle, nodeName, proxyEntryYAML string) string {
+	rules, rulesErr := mihomoRulesFn()
+	var b strings.Builder
+	b.Grow(len(rules) + 1024)
+	b.WriteString(mihomoClientHeader(client) + "\n")
+	if subtitle != "" {
+		if !strings.HasPrefix(subtitle, "#") {
+			b.WriteString("# ")
+		}
+		b.WriteString(subtitle + "\n\n")
+	} else {
+		b.WriteByte('\n')
+	}
+	b.WriteString("mixed-port: 7897\n")
+	b.WriteString("allow-lan: false\n")
+	b.WriteString("mode: rule\n")
+	b.WriteString("log-level: info\n")
+	b.WriteString("ipv6: false\n")
+	b.WriteString("unified-delay: true\n\n")
+	b.WriteString("profile:\n")
+	b.WriteString("  store-selected: true\n\n")
+	b.WriteString("dns:\n")
+	b.WriteString("  enable: true\n")
+	b.WriteString("  ipv6: false\n")
+	b.WriteString("  enhanced-mode: fake-ip\n")
+	b.WriteString("  respect-rules: true\n")
+	b.WriteString("  default-nameserver:\n")
+	b.WriteString("    - 223.5.5.5\n")
+	b.WriteString("    - 119.29.29.29\n")
+	b.WriteString("  nameserver:\n")
+	b.WriteString("    - https://dns.alidns.com/dns-query\n")
+	b.WriteString("    - https://doh.pub/dns-query\n")
+	b.WriteString("  proxy-server-nameserver:\n")
+	b.WriteString("    - 223.5.5.5\n")
+	b.WriteString("    - 119.29.29.29\n\n")
+	b.WriteString("proxies:\n")
+	b.WriteString(proxyEntryYAML)
+	if !strings.HasSuffix(proxyEntryYAML, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("proxy-groups:\n")
+	b.WriteString("  - name: Proxy\n")
+	b.WriteString("    type: select\n")
+	b.WriteString("    proxies:\n")
+	b.WriteString("      - " + yamlQuote(nodeName) + "\n")
+	b.WriteString("      - DIRECT\n")
+	b.WriteString("      - REJECT\n\n")
+	if rulesErr == nil && rules != "" {
+		b.WriteString(rules)
+		if !strings.HasSuffix(rules, "\n") {
+			b.WriteByte('\n')
+		}
+	} else {
+		b.WriteString("rules:\n")
+		b.WriteString("  - MATCH,Proxy\n")
+	}
+	return b.String()
+}
+
+// clashYAML 生成带本地 SOCKS5 节点与内置 Shadowrocket 黑名单/去广告规则的 Mihomo 配置。
+func (s *Server) clashYAML(host, client string) string {
 	s.mu.Lock()
 	country := s.country
 	s.mu.Unlock()
@@ -1353,29 +1694,20 @@ func (s *Server) clashYAML(host string) string {
 		country = loadCountry()
 	}
 	name := "URnetwork-" + country
-	var b strings.Builder
-	b.WriteString("# 由 urnetd 生成 —— 只是一个本地 SOCKS5 节点，分流规则请在客户端里配\n")
-	b.WriteString("dns:\n")
-	b.WriteString("  # 客户端若开了 dns.respect-rules，缺这一项会被 mihomo 判为无效配置\n")
-	b.WriteString("  proxy-server-nameserver:\n")
-	b.WriteString("    - 223.5.5.5\n")
-	b.WriteString("    - 1.1.1.1\n")
-	b.WriteString("proxies:\n")
-	b.WriteString("  - name: " + yamlQuote(name) + "\n")
-	b.WriteString("    type: socks5\n")
-	b.WriteString("    server: " + yamlQuote(host) + "\n")
-	b.WriteString("    port: " + strconv.Itoa(proxyPort) + "\n")
-	b.WriteString("    username: " + yamlQuote(socksUser) + "\n")
-	b.WriteString("    password: " + yamlQuote(socksPassword()) + "\n")
-	b.WriteString("    udp: true\n")
-	b.WriteString("proxy-groups:\n")
-	b.WriteString("  - name: \"URnetwork\"\n")
-	b.WriteString("    type: select\n")
-	b.WriteString("    proxies:\n")
-	b.WriteString("      - " + yamlQuote(name) + "\n")
-	b.WriteString("rules:\n")
-	b.WriteString("  - MATCH,URnetwork\n")
-	return b.String()
+	var pb strings.Builder
+	pb.WriteString("  - name: " + yamlQuote(name) + "\n")
+	pb.WriteString("    type: socks5\n")
+	pb.WriteString("    server: " + yamlQuote(host) + "\n")
+	pb.WriteString("    port: " + strconv.Itoa(proxyPort) + "\n")
+	pb.WriteString("    username: " + yamlQuote(socksUser) + "\n")
+	pb.WriteString("    password: " + yamlQuote(socksPassword()) + "\n")
+	pb.WriteString("    udp: true\n")
+	return renderMihomoConfig(
+		client,
+		"由 urnetd 生成 — 本地 SOCKS5 节点 + Shadowrocket 黑名单与去广告规则适配",
+		name,
+		pb.String(),
+	)
 }
 
 // handleSub 订阅地址：/sub/<token>.yaml，用令牌代替登录态
@@ -1387,6 +1719,7 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host := nodeHostFrom(r.URL.Query().Get("host"))
+	client := r.URL.Query().Get("client")
 	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	// 客户端多半拿文件名当订阅名，所以带上地区
@@ -1398,47 +1731,64 @@ func (s *Server) handleSub(w http.ResponseWriter, r *http.Request) {
 	}
 	fn := "URnetwork-" + strings.ReplaceAll(country, " ", "-") + ".yaml"
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+fn+"\"")
-	w.Write([]byte(s.clashYAML(host)))
+	w.Write([]byte(s.clashYAML(host, client)))
+}
+
+var (
+	openURLFn           = openURL
+	supportsAppImportFn = supportsAppImport
+)
+
+func listenPort() string {
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil || port == "" {
+		return "8877"
+	}
+	return port
+}
+
+func (s *Server) pushInstallConfig(w http.ResponseWriter, scheme, subURL, subName, clientName, logTarget string) {
+	link := scheme + "://install-config?url=" + url.QueryEscape(subURL)
+	if subName != "" {
+		link += "&name=" + url.QueryEscape(subName)
+	}
+	if err := openURLFn(link); err != nil {
+		w.WriteHeader(500)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error(), "subUrl": subURL, "link": link})
+		return
+	}
+	s.note("[urnetd] 已把订阅推给 " + clientName + ": " + logTarget)
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "subUrl": subURL, "link": link})
 }
 
 // pushSub 把订阅地址用某个客户端的深链推过去。
 // Clash 系客户端都认 <scheme>://install-config?url=<订阅地址>，自己来拉配置。
-func (s *Server) pushSub(w http.ResponseWriter, r *http.Request, scheme, clientName string) {
+func (s *Server) pushSub(w http.ResponseWriter, r *http.Request, scheme, client, clientName string) {
 	if r.Method != "POST" {
 		w.WriteHeader(405)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	host := nodeHostFrom(r.URL.Query().Get("host"))
-	_, port, err := net.SplitHostPort(listenAddr)
-	if err != nil {
-		port = "8877"
-	}
-	subURL := "http://127.0.0.1:" + port + "/sub/" + subToken() + ".yaml?host=" + url.QueryEscape(host)
-	link := scheme + "://install-config?url=" + url.QueryEscape(subURL)
+	subURL := "http://127.0.0.1:" + listenPort() + "/sub/" + subToken() + ".yaml?host=" + url.QueryEscape(host) + "&client=" + url.QueryEscape(client)
 	s.mu.Lock()
 	country := s.country
 	s.mu.Unlock()
+	subName := ""
 	if country != "" {
-		link += "&name=" + url.QueryEscape("URnetwork-"+country)
+		subName = "URnetwork-" + country
 	}
-	if err := openURL(link); err != nil {
-		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error(), "subUrl": subURL})
-		return
-	}
-	s.note("[urnetd] 已把订阅推给 " + clientName + ": " + host)
-	json.NewEncoder(w).Encode(map[string]any{"ok": true, "subUrl": subURL, "link": link})
+	s.pushInstallConfig(w, scheme, subURL, subName, clientName, host)
 }
 
 // 一键导入 Clash Verge
 func (s *Server) handlePushClash(w http.ResponseWriter, r *http.Request) {
-	s.pushSub(w, r, "clash", "Clash Verge")
+	s.pushSub(w, r, "clash", "clash", "Clash Verge")
 }
 
 // 一键导入 FlClash（它同时注册了 clash / clashmeta / flclash，用 flclash 才不歧义）
 func (s *Server) handlePushFlClash(w http.ResponseWriter, r *http.Request) {
-	s.pushSub(w, r, "flclash", "FlClash")
+	s.pushSub(w, r, "flclash", "flclash", "FlClash")
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -1500,6 +1850,10 @@ func main() {
 		}
 	case "token":
 		doToken(os.Args[2:])
+	case "account":
+		doAccount(os.Args[2:])
+	case "upgrade", "update":
+		doUpgrade(os.Args[2:])
 	case "set-password":
 		pw := ""
 		if len(os.Args) > 2 {
@@ -1530,9 +1884,11 @@ func main() {
 		fmt.Println("  ./urnetd token         查看凭据有效期")
 		fmt.Println("  ./urnetd token show    打印完整 JWT（拷到别的机器用）")
 		fmt.Println("  ./urnetd token import <文件|->   导入 JWT 或 .auth_state")
+		fmt.Println("  ./urnetd account <list|add|use|remove|check>  多账号管理与切换")
+		fmt.Println("  ./urnetd upgrade [check]  检查或从 GitHub Releases 在线升级")
 		fmt.Println()
 		fmt.Println("环境变量: URNETD_LISTEN / URNET_PORT / URNET_BIN / URNET_AUTH_STATE")
-		fmt.Println("          URNET_SOCKS_USER / URNET_SOCKS_PASS")
+		fmt.Println("          URNET_SOCKS_USER / URNET_SOCKS_PASS / URNETD_UPDATE_REPO / URNETD_UPDATE_API")
 	default:
 		serve()
 	}
@@ -1582,6 +1938,7 @@ func serve() {
 		return
 	}
 
+	cleanupOldWindowsBinary()
 	s := NewServer()
 
 	if err := os.MkdirAll(filepath.Dir(confFile), 0o755); err != nil {
@@ -1615,14 +1972,27 @@ func serve() {
 		}()
 	}
 
-	// 启动时先把凭据弄到本地（macOS 跨 App 容器可能读不了）
+	// 启动时先把凭据弄到本地并迁移进多账号池（macOS 跨 App 容器可能读不了）
 	authStateMissing := ""
-	if p, err := ensureAuthState(authState); err != nil {
-		authStateMissing = err.Error()
-		fmt.Printf("  提示：读不到 URnetwork App 的凭据（%v），代理可能起不来。\n  手动把 .auth_state 复制到 %s 再重启即可。\n", err, filepath.Join(filepath.Dir(confFile), "auth_state"))
-	} else if p != authState {
-		authState = p
-		fmt.Println("  凭据已复制到本地:", p)
+	if len(loadConf().Accounts) == 0 {
+		if p, err := ensureAuthState(authState); err != nil {
+			authStateMissing = err.Error()
+			fmt.Printf("  提示：读不到 URnetwork App 的凭据（%v），代理可能起不来。\n  手动把 .auth_state 复制到 %s 再重启即可。\n", err, filepath.Join(filepath.Dir(confFile), "auth_state"))
+		} else if p != authState {
+			authState = p
+			fmt.Println("  凭据已复制到本地:", p)
+		}
+	}
+	_ = ensureAccountsMigrated()
+	if curConf := loadConf(); curConf.ActiveAccountID != "" {
+		s.mu.Lock()
+		s.activeAccountID = curConf.ActiveAccountID
+		s.mu.Unlock()
+		if p := s.activeAccountAuthPath(); p != "" {
+			if st, err := os.Stat(p); err == nil && st.Size() > 0 {
+				authStateMissing = ""
+			}
+		}
 	}
 	authStateBroken = authStateMissing
 
@@ -1658,18 +2028,41 @@ func serve() {
 		}
 	}()
 
-	// 监视凭据文件：App 刷新或命令行导入后，自动重启代理让新 token 生效
+	// 监视活跃凭据文件与配置变更：App 刷新或命令行 `urnetd token` / `urnetd account use` 后自动生效
 	go func() {
+		watchedPath := s.activeAccountAuthPath()
 		var last time.Time
-		if st, err := os.Stat(authState); err == nil {
+		if st, err := os.Stat(watchedPath); err == nil {
 			last = st.ModTime()
 		}
 		for range time.Tick(30 * time.Second) {
-			st, err := os.Stat(authState)
+			confActive := loadConf().ActiveAccountID
+			if confActive != "" && confActive != s.currentActiveAccountID() {
+				s.note("[urnetd] 检测到活跃账号配置变更，切换至 " + confActive)
+				_, _ = s.SwitchAccount(confActive, "config_watch")
+				watchedPath = s.activeAccountAuthPath()
+				if st, err := os.Stat(watchedPath); err == nil {
+					last = st.ModTime()
+				}
+				continue
+			}
+
+			curPath := s.activeAccountAuthPath()
+			if curPath != watchedPath {
+				watchedPath = curPath
+				if st, err := os.Stat(watchedPath); err == nil {
+					last = st.ModTime()
+				}
+				continue
+			}
+			st, err := os.Stat(watchedPath)
 			if err != nil || !st.ModTime().After(last) {
 				continue
 			}
 			last = st.ModTime()
+			if s.shouldIgnoreAuthWatch() {
+				continue
+			}
 			s.mu.Lock()
 			running, c := s.running, s.country
 			s.mu.Unlock()
@@ -1681,29 +2074,15 @@ func serve() {
 		}
 	}()
 
-	// 存了账号密码的话，每 6 小时检查一次，快过期就自动续期
+	// 每 6 小时巡检账号池内所有启用账号，接近过期时按官方接口续期或回退账号密码
 	go func() {
 		for range time.Tick(6 * time.Hour) {
-			c := loadConf()
-			if c.UserAuth == "" || c.Password == "" {
-				continue
-			}
-			info, _, err := tokenStatus()
-			if err == nil && !info.Expired && info.DaysLeft > 5 {
-				continue
-			}
-			jwt, _, err := loginWithPassword(c.UserAuth, c.Password)
-			if err != nil {
-				s.note("[urnetd] 自动续期失败: " + err.Error())
-				continue
-			}
-			if err := writeByJwt(authState, jwt); err != nil {
-				s.note("[urnetd] 自动续期写入失败: " + err.Error())
-				continue
-			}
-			s.note("[urnetd] 凭据已自动续期（文件变动会触发代理重启）")
+			s.renewAccountPool()
 		}
 	}()
+
+	// 后台按策略自动只读检查 GitHub Releases 新版本（仅提示，不自动静默重启）
+	s.startUpgradeAutoCheckLoop()
 
 	mux := http.NewServeMux()
 	// 免登录：登录页与登录/登出接口
@@ -1738,6 +2117,7 @@ func serve() {
 	mux.HandleFunc("/api/push-clash", s.authWrap(s.handlePushClash))
 	mux.HandleFunc("/api/push-flclash", s.authWrap(s.handlePushFlClash))
 	// 订阅地址用令牌鉴权，Clash 拉取时没有登录态
+	mux.HandleFunc("/sub/hosted/", s.handleHostedSub)
 	mux.HandleFunc("/sub/", s.handleSub)
 	mux.HandleFunc("/api/logs", s.authWrap(s.handleLogs))
 	mux.HandleFunc("/api/shutdown", s.authWrap(s.handleShutdown))
@@ -1745,6 +2125,32 @@ func serve() {
 	mux.HandleFunc("/api/token", s.authWrap(s.handleToken))
 	mux.HandleFunc("/api/login-cred", s.authWrap(s.handleLoginCred))
 	mux.HandleFunc("/api/auth-code", s.authWrap(s.handleAuthCode))
+	mux.HandleFunc("/api/accounts", s.authWrap(s.handleAccounts))
+	mux.HandleFunc("/api/accounts/switch", s.authWrap(s.handleAccountSwitch))
+	mux.HandleFunc("/api/accounts/check", s.authWrap(s.handleAccountCheck))
+	mux.HandleFunc("/api/accounts/policy", s.authWrap(s.handleAccountPolicy))
+	mux.HandleFunc("/api/accounts/", s.authWrap(s.handleAccountItem))
+	mux.HandleFunc("/api/hosted/status", s.authWrap(s.handleHostedStatus))
+	mux.HandleFunc("/api/hosted/locations", s.authWrap(s.handleHostedLocations))
+	mux.HandleFunc("/api/hosted/providers", s.authWrap(s.handleHostedProviders))
+	mux.HandleFunc("/api/hosted/create", s.authWrap(s.handleHostedCreate))
+	mux.HandleFunc("/api/hosted/remove", s.authWrap(s.handleHostedRemove))
+	mux.HandleFunc("/api/hosted/test", s.authWrap(s.handleHostedTest))
+	mux.HandleFunc("/api/hosted/reputation", s.authWrap(s.handleHostedReputation))
+	mux.HandleFunc("/api/hosted/keep", s.authWrap(s.handleHostedKeep))
+	mux.HandleFunc("/api/hosted/clash.yaml", s.authWrap(s.handleHostedClash))
+	mux.HandleFunc("/api/hosted/shadowrocket", s.authWrap(s.handleHostedShadowrocket))
+	mux.HandleFunc("/api/hosted/qr", s.authWrap(s.handleHostedQR))
+	mux.HandleFunc("/api/hosted/push-shadowrocket", s.authWrap(s.handleHostedPushShadowrocket))
+	mux.HandleFunc("/api/hosted/push-clash", s.authWrap(s.handleHostedPushClash))
+	mux.HandleFunc("/api/hosted/push-flclash", s.authWrap(s.handleHostedPushFlClash))
+	mux.HandleFunc("/api/hosted/hunt", s.authWrap(s.handleHostedHunt))
+	mux.HandleFunc("/api/hosted/hunt/start", s.authWrap(s.handleHostedHuntStart))
+	mux.HandleFunc("/api/hosted/hunt/stop", s.authWrap(s.handleHostedHuntStop))
+	mux.HandleFunc("/api/upgrade/status", s.authWrap(s.handleUpgradeStatus))
+	mux.HandleFunc("/api/upgrade/check", s.authWrap(s.handleUpgradeCheck))
+	mux.HandleFunc("/api/upgrade/policy", s.authWrap(s.handleUpgradePolicy))
+	mux.HandleFunc("/api/upgrade/apply", s.authWrap(s.handleUpgradeApply))
 	// 获取授权码的示意图（编译进二进制，离线也能看）
 	mux.HandleFunc("/help/authcode.png", s.authWrap(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -1765,7 +2171,8 @@ func serve() {
 	}))
 
 	srv := &http.Server{Addr: listenAddr, Handler: mux}
-	if err := srv.ListenAndServe(); err != nil {
+	s.setHTTPServer(srv)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -1801,15 +2208,20 @@ body{margin:0;background:var(--bg);color:var(--text);
 .nav:hover{background:rgba(255,255,255,.04);color:var(--text)}
 .nav.on{background:var(--card2);color:var(--text);font-weight:500}
 .nav svg{width:17px;height:17px;flex:0 0 17px}
+.nav-badge{margin-left:auto;font-size:10px;line-height:1;padding:2px 6px;border-radius:999px;
+  background:rgba(245,165,36,.2);color:#f7c46b;border:1px solid rgba(245,165,36,.38);display:none}
+.nav-badge.on{display:inline-flex}
 .sidefoot{margin-top:auto;display:grid;gap:8px}
 .refchip{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:#9ac0fb;
   background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.3);border-radius:8px;
   padding:6px 8px;cursor:pointer;text-align:center}
 .refchip:hover{background:rgba(59,130,246,.2)}
 main{flex:1;min-width:0;padding:18px 22px 96px}
-.top{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .top h1{font-size:17px;font-weight:600;margin:0}
-.status{display:inline-flex;align-items:center;gap:7px;margin-left:auto;font-size:12.5px;
+.acctbar{display:inline-flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:12px;margin-left:auto}
+.acctbar select{padding:3px 8px;font-size:12px;border-radius:8px;background:#16181c;max-width:170px}
+.status{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;
   color:var(--muted);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:5px 12px}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--dim);display:inline-block}
 .dot.on{background:var(--ok);box-shadow:0 0 0 3px rgba(52,199,89,.15)}
@@ -1872,11 +2284,13 @@ input::placeholder{color:var(--dim)}
 .ritem.on b{color:#8fb9f7}
 .uri{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;background:#1a1c20;
   border:1px solid var(--line);border-radius:10px;padding:10px 12px;word-break:break-all;color:#c9ccd2}
-#qr{display:block;width:166px;height:166px;background:#fff;border-radius:12px;padding:6px;margin:4px auto 8px}
+#qr,#hosted-qr{display:block;width:166px;height:166px;background:#fff;border-radius:12px;padding:6px;margin:4px auto 8px}
 pre{margin:0;background:#16181c;border:1px solid var(--line);border-radius:12px;padding:10px;
   font-size:11.5px;line-height:1.5;max-height:250px;overflow:auto;white-space:pre-wrap;
   word-break:break-all;color:#9aa0a9}
 .err{color:#ff9d9d;font-size:12px;min-height:16px;margin-top:8px}
+.err.ok{color:#7ee2a0;background:rgba(52,199,89,.1);border:1px solid rgba(52,199,89,.28);border-radius:8px;padding:7px 10px}
+.err.bad{color:#ff9d9d;background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.28);border-radius:8px;padding:7px 10px}
 .muted{color:var(--muted);font-size:12px}
 .field label{display:block;font-size:11.5px;color:var(--muted);margin-bottom:6px}
 .cols2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -1946,9 +2360,18 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="6" height="6" rx="1.4"/><rect x="14" y="14" width="6" height="6" rx="1.4"/><path d="M10 7h4a3 3 0 0 1 3 3v4"/></svg>
       节点
     </div>
+    <div class="nav" data-view="hosted">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 18h16M6 14a8 8 0 1 1 12 0M9 14a4 4 0 1 1 6 0M12 14v4"/></svg>
+      住宅出口
+    </div>
+    <div class="nav" data-view="accounts">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5"/><circle cx="17" cy="9" r="2.3"/><path d="M16.5 14.3c2.2.3 4 1.8 4 4.2"/></svg>
+      账号
+    </div>
     <div class="nav" data-view="settings">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3"/><path d="M20 12h1M3 12h1M12 3v1M12 20v1M17.7 6.3l.7-.7M5.6 18.4l.7-.7M17.7 17.7l.7.7M5.6 5.6l.7.7"/></svg>
-      设置
+      <span>设置</span>
+      <span class="nav-badge" id="nav-upg-badge">新版本</span>
     </div>
     <div class="sidefoot">
       <div class="refchip" id="refchip" title="点击复制推荐码">推荐码 5CAI7C</div>
@@ -1960,8 +2383,16 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
   <main>
     <div class="top">
       <h1 id="page-title">仪表盘</h1>
+      <div class="acctbar" id="top-acct">
+        <span class="muted">账号</span>
+        <select id="top-acct-sel" title="快速切换活跃账号"><option value="">—</option></select>
+        <span class="chip" id="top-acct-chip">—</span>
+        <span class="muted" id="top-acct-days">—</span>
+        <button class="btn" id="top-acct-manage" style="padding:3px 8px;font-size:11.5px">管理</button>
+      </div>
       <span class="status"><i class="dot" id="dot"></i><span id="stext">连接中…</span></span>
     </div>
+    <div class="err" id="top-acct-err" style="margin:-8px 0 10px;display:none"></div>
     <section class="view on" id="view-dash">
       <div class="card guide" id="guide" style="margin-bottom:14px">
         <div class="steps">
@@ -1997,7 +2428,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
         <div class="card">
           <div class="hd"><span>凭据</span><span class="chip" id="c-jwt">—</span></div>
           <div class="big sm" id="s-jwt">—</div>
-          <div class="sub">到期后重新拿授权码</div>
+          <div class="sub">接近到期时尝试官方接口续期；失败时重新授权</div>
           <div class="bar"><i id="jwtbar"></i></div>
         </div>
       </div>
@@ -2050,6 +2481,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
             <button class="btn" id="pushclash">导入 Clash Verge</button>
             <button class="btn" id="pushflclash">导入 FlClash</button>
           </div>
+          <div class="muted" style="font-size:12px;margin-bottom:10px">「导入 Clash Verge / FlClash」会推送内置 Shadowrocket 黑名单分流与去广告规则（约 7.6 万条）的 Mihomo 配置，自动接管本地 SOCKS5 节点。</div>
           <div class="uri" id="uri">—</div>
           <div class="err" id="err"></div>
 
@@ -2080,13 +2512,254 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       </div>
     </section>
 
+    <section class="view" id="view-hosted">
+      <div class="card">
+        <div class="hd"><span>托管 HTTPS 住宅出口筛选</span><button class="btn" id="hosted-refresh">刷新账号额度</button><button class="btn" id="hosted-goto-acct" style="margin-left:auto">切换账号</button></div>
+        <div class="muted" style="line-height:1.8">免费账号当前最多 1 条活跃托管代理、每分钟最多新建 5 条；HTTPS 可用，SOCKS5 与强制住宅筛选属于 Pro。闲置约 30 天的代理可能被回收。为保护现有线路，账号已有代理时本页不会创建、替换或删除它。住宅标签及风险评分需在 Ping0 / Scamalytics 人工核验，未核验会保持未通过。</div>
+        <div class="kv" style="margin-top:12px"><span>当前操作账号</span><b id="hosted-acct">—</b></div>
+        <div class="kv"><span>账号托管代理占用</span><b id="hosted-count">读取中…</b></div>
+        <div class="kv"><span>近一分钟创建次数</span><b id="hosted-rate">— / 5</b></div>
+        <div class="kv"><span>本服务测试代理</span><b id="hosted-owned">无</b></div>
+        <div class="err" id="hosted-error"></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="hd"><span>半自动筛选（Auto Hunt）</span><span class="chip" id="hunt-status-chip">空闲</span></div>
+        <div class="muted" style="margin-bottom:10px">自动串联抽样 → 建代理 → 初测 3 次 → 淘汰释放 → 等待 10 分钟复测 3 次；全部通过后停在「待人工终审」，绝不自动保留或切换全局 SOCKS5 主账号。</div>
+        <div class="row" style="margin-bottom:8px">
+          <select id="hunt-country"><option value="">选择国家</option></select>
+          <input id="hunt-max-cand" type="number" min="1" max="50" value="20" placeholder="最大尝试数 (默认20/上限50)" title="最大尝试候选数 (1-50)">
+          <input id="hunt-max-lat" type="number" min="0" placeholder="延迟上限 ms（可选，0=不限）" title="单次测试延迟上限 ms">
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <label class="chk"><input type="checkbox" id="hunt-multi"><span>多账号空闲轮询（遇到限频或已有代理自动切换池内空闲健康账号，不切主 SOCKS5）</span></label>
+          <button class="btn p" id="hunt-start" style="margin-left:auto">开始自动筛选</button>
+          <button class="btn d" id="hunt-stop" disabled>停止筛选</button>
+        </div>
+        <div class="kv"><span>当前阶段</span><b id="hunt-phase">—</b></div>
+        <div class="kv"><span>进度（已试 / 淘汰 / 已排除）</span><b id="hunt-progress">0 / 0 / 0</b></div>
+        <div class="kv"><span>当前筛选账号</span><b id="hunt-account">—</b></div>
+        <div class="kv"><span>等待 / 复测倒计时</span><b id="hunt-countdown">—</b></div>
+        <div class="muted" id="hunt-msg" style="margin-top:8px"></div>
+        <div class="err" id="hunt-error"></div>
+        <div id="hunt-review-box" style="display:none;margin-top:12px;padding:12px;border-radius:12px;border:1px solid rgba(52,199,89,.45);background:rgba(52,199,89,.08)">
+          <div class="hd" style="margin-bottom:8px"><span style="color:#7ee2a0;font-weight:600">待人工终审候选（6 次测速全部通过）</span><span class="chip ok" id="hunt-review-acct">所属账号：—</span></div>
+          <div class="kv"><span>出口 IP</span><b id="hunt-review-ip">—</b></div>
+          <div class="kv"><span>地区 / ASN / ISP</span><b id="hunt-review-net">—</b></div>
+          <div class="kv"><span>6 次测速摘要</span><b id="hunt-review-perf">—</b></div>
+          <div class="row" style="margin-top:10px">
+            <a class="btn p" id="hunt-ping-link" target="_blank" rel="noopener">打开 Ping0 核查</a>
+            <a class="btn p" id="hunt-scam-link" target="_blank" rel="noopener">打开 Scamalytics 核查</a>
+            <span class="muted">核查后请在下方「当前候选」填写风控分并点「通过并保留」</span>
+          </div>
+        </div>
+        <details class="adv" style="margin-top:10px">
+          <summary>最近淘汰与跳过记录</summary>
+          <div class="advbody">
+            <pre id="hunt-rejections">暂无淘汰记录</pre>
+          </div>
+        </details>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="hd"><span>按国家抽样 provider（quality 排序）</span></div>
+        <div class="row" style="margin-bottom:10px"><select id="hosted-country"><option value="">选择国家</option></select><button class="btn p" id="hosted-search">查询候选</button><button class="btn" id="hosted-more" disabled>排除已显示候选，再抽一批</button></div>
+        <div class="muted" style="margin-bottom:10px">免费账号不能要求平台只返回住宅出口。查询只读；生成候选 HTTPS 代理会占用账号唯一免费名额。</div>
+        <div id="hosted-providers" class="muted">尚未查询</div>
+      </div>
+      <div class="card" id="hosted-current-card" style="display:none;margin-top:14px">
+        <div class="hd"><span>当前候选</span><span class="chip warn">HTTPS 托管代理</span><span class="chip ok" id="hosted-kept-chip" style="display:none">已保留</span></div>
+        <div class="kv"><span>候选所属账号</span><b id="hosted-cand-acct">—</b></div>
+        <div class="kv"><span>Provider client ID</span><b id="hosted-provider-id">—</b></div><div class="kv"><span>托管代理 ID</span><b id="hosted-proxy-id">—</b></div>
+        <div id="hosted-current" class="uri" style="margin-bottom:12px">—</div>
+        <div class="row" style="margin-bottom:10px">
+          <button class="btn" id="hosted-test-initial">初测 3 次</button><button class="btn" id="hosted-test-delayed">间隔复测 3 次</button><button class="btn" id="hosted-copy">复制 HTTPS URL</button>
+          <a class="btn" id="hosted-clash" href="/api/hosted/clash.yaml?client=clash">下载 Clash Verge 配置</a>
+          <a class="btn" id="hosted-flclash" href="/api/hosted/clash.yaml?client=flclash">下载 FlClash 配置</a>
+        </div>
+        <div class="row" style="margin-bottom:12px">
+          <button class="btn p" id="hosted-push-sr">导入 Shadowrocket</button>
+          <button class="btn" id="hosted-push-clash">导入 Clash Verge</button>
+          <button class="btn" id="hosted-push-flclash">导入 FlClash</button>
+        </div>
+        <div id="hosted-qr-box" style="display:none;margin-bottom:12px;padding:12px;border-radius:12px;border:1px solid var(--line);background:#181a1f">
+          <div class="hd" style="margin-bottom:8px"><span>Shadowrocket 二维码添加</span><span class="chip ok">HTTPS 节点</span></div>
+          <div class="cols2" style="align-items:center;gap:14px">
+            <div style="text-align:center">
+              <img id="hosted-qr" alt="住宅出口 Shadowrocket 二维码">
+              <div class="muted">手机：用 Shadowrocket 扫描此二维码直接添加 HTTPS 节点</div>
+            </div>
+            <div>
+              <div class="muted" style="margin-bottom:6px">Shadowrocket 分享链接（扫码或点上方「导入 Shadowrocket」即可添加）</div>
+              <div class="uri" id="hosted-sr-uri" style="margin-bottom:8px">—</div>
+              <div class="row">
+                <button class="btn" id="hosted-copy-sr">复制 Shadowrocket 链接</button>
+              </div>
+              <div class="muted" style="margin-top:8px">「导入 Clash Verge / FlClash」或下载配置均包含内置 Shadowrocket 黑名单分流与去广告规则（约 7.6 万条），仅添加住宅出口节点，不切换当前本地 SOCKS5 连接。</div>
+            </div>
+          </div>
+        </div>
+        <div class="muted" style="margin-bottom:10px">每轮会查询出口 3 次、验证 HTTPS 网页，并下载 3 个约 1 MiB 的小文件。间隔复测需在初测至少 10 分钟后。只有 6 次出口一致、目标国家匹配且风险检查通过后才能保留。保留只标记本地候选，不固定静态 IP。</div>
+        <pre id="hosted-checks">暂无检测结果</pre>
+        <div class="field" style="margin-top:14px">
+          <label>人工记录 Ping0 / Scamalytics（页面查询失败就留空；不能按未查到视为安全）</label>
+          <div class="cols2"><input id="hosted-ping0" type="number" min="0" max="100" placeholder="Ping0 风控分"><input id="hosted-shared" type="number" min="0" placeholder="Ping0 共享人数估算"></div>
+          <input id="hosted-scam" type="number" min="0" max="100" placeholder="Scamalytics 欺诈分" style="width:100%;margin-top:8px">
+          <input id="hosted-flags" style="width:100%;margin-top:8px" placeholder="人工核验标记，需含 residential；记录 proxy/VPN/Tor/hosting/黑名单结果">
+          <div class="row" style="margin-top:8px"><label class="chk"><input type="checkbox" id="hosted-residential">住宅</label><label class="chk"><input type="checkbox" id="hosted-proxy-flag">Proxy</label><label class="chk"><input type="checkbox" id="hosted-vpn-flag">VPN</label><label class="chk"><input type="checkbox" id="hosted-tor-flag">Tor</label><label class="chk"><input type="checkbox" id="hosted-hosting-flag">机房</label><label class="chk"><input type="checkbox" id="hosted-blacklist-flag">黑名单</label></div>
+          <div class="row" style="margin-top:8px"><a class="btn" id="hosted-ping-link" target="_blank" rel="noopener">打开 Ping0</a><a class="btn" id="hosted-scam-link" target="_blank" rel="noopener">打开 Scamalytics</a><button class="btn" id="hosted-save-reputation">保存检测记录</button><button class="btn p" id="hosted-keep">通过并保留</button><button class="btn d" id="hosted-remove">淘汰并删除本工具测试代理</button></div>
+          <div class="err" id="hosted-cand-error"></div>
+          <div class="muted" style="margin-top:8px">只有点击「通过并保留」后，才能启用 Shadowrocket 扫码/一键导入以及 Clash Verge / FlClash 订阅推送和配置下载（含约 7.6 万条黑名单与去广告规则），不会自动切换当前节点。</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-accounts">
+      <div class="grid g2">
+        <div class="card">
+          <div class="hd"><span>添加账号</span><span class="muted">独立 0600 凭据存储</span></div>
+          <div class="field" style="margin-bottom:10px">
+            <label>添加方式</label>
+            <div class="row">
+              <select id="acct-mode">
+                <option value="auth_code">一次性授权码（推荐）</option>
+                <option value="password">账号密码登录</option>
+                <option value="token">粘贴 JWT / .auth_state</option>
+              </select>
+              <input id="acct-alias" placeholder="别名（可选，默认网络名）">
+            </div>
+          </div>
+          <div class="field" id="acct-box-code" style="margin-bottom:10px">
+            <label>授权码（App → Account Tools → Copy Auth Code，1 分钟内有效）</label>
+            <input id="acct-code" style="width:100%" placeholder="粘贴一次性授权码">
+          </div>
+          <div class="field" id="acct-box-pass" style="display:none;margin-bottom:10px">
+            <label>URnetwork 账号与密码</label>
+            <div class="cols2">
+              <input id="acct-ua" placeholder="账号（邮箱 / 用户 ID）">
+              <input id="acct-pw" type="password" placeholder="密码" autocomplete="off">
+            </div>
+            <label class="chk" style="margin-top:8px"><input type="checkbox" id="acct-remember" checked><span>保存备用凭据（JWT 刷新失败时回退；设面板密码时静态加密）</span></label>
+          </div>
+          <div class="field" id="acct-box-token" style="display:none;margin-bottom:10px">
+            <label>JWT 或 .auth_state 内容</label>
+            <input id="acct-token" style="width:100%" placeholder="粘贴完整 JWT 或 .auth_state JSON">
+          </div>
+          <div class="row" style="margin-bottom:10px">
+            <div style="width:110px">
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px">优先级(小优先)</label>
+              <input id="acct-prio" type="number" min="1" value="1" style="width:100%">
+            </div>
+            <label class="chk" style="margin-top:16px"><input type="checkbox" id="acct-add-enabled" checked><span>参与自动切换</span></label>
+            <label class="chk" style="margin-top:16px"><input type="checkbox" id="acct-activate"><span>添加后立即切为活跃</span></label>
+            <button class="btn p" id="acct-add-btn" style="margin-left:auto;margin-top:14px">添加账号</button>
+          </div>
+          <div class="err" id="acct-msg"></div>
+        </div>
+
+        <div class="card">
+          <div class="hd"><span>自动切换策略</span><span class="muted">保守防抖 · 断网不误切</span></div>
+          <div class="row" style="margin-bottom:12px">
+            <label class="chk"><input type="checkbox" id="pol-enabled"><span>启用故障自动切换账号</span></label>
+          </div>
+          <div class="cols2" style="margin-bottom:10px">
+            <div class="field">
+              <label>选号策略</label>
+              <select id="pol-strategy" style="width:100%">
+                <option value="priority">优先级优先 (priority)</option>
+                <option value="round_robin">顺序轮询 (round_robin)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>最小切换防抖（秒）</label>
+              <input id="pol-debounce" type="number" min="5" value="60" style="width:100%">
+            </div>
+          </div>
+          <div class="cols2" style="margin-bottom:12px">
+            <div class="field">
+              <label>连续探测失败阈值</label>
+              <input id="pol-probe" type="number" min="1" value="3" style="width:100%">
+            </div>
+            <div class="field">
+              <label>10 分钟内熔断上限</label>
+              <input id="pol-max10" type="number" min="1" value="5" style="width:100%">
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn p" id="pol-save">保存策略</button>
+            <span class="muted" id="pol-msg"></span>
+          </div>
+          <div class="muted" style="margin-top:12px;line-height:1.7">仅在认证失效（401/403 且续期失败）、账号封禁/配额耗尽或排除本地断网后的连续故障时触发切换；「住宅出口」创建限流不会触发全局切号。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="hd">
+          <span>账号池</span>
+          <span class="muted" id="acct-summary-count">0 个账号</span>
+          <div class="right">
+            <button class="btn" id="acct-check-all">全部校验</button>
+            <button class="btn" id="acct-refresh">刷新</button>
+          </div>
+        </div>
+        <div class="err" id="acct-list-err" style="margin-top:0;margin-bottom:10px"></div>
+        <div id="acct-list" class="muted">加载中…</div>
+      </div>
+    </section>
+
     <section class="view" id="view-settings">
       <div class="card">
-        <div class="hd"><span>版本</span></div>
+        <div class="hd"><span>版本</span><div class="right"><span class="chip" id="upg-chip">未检查</span></div></div>
         <div class="kv"><span>urnetd</span><b id="ver2">—</b></div>
         <div class="kv"><span>平台</span><b id="plat">—</b></div>
-        <div style="height:18px"></div>
-        <div class="hd"><span>凭据与地址</span><div class="right"><span class="muted" id="tokeninfo"></span></div></div>
+
+        <div style="border-top:1px solid var(--line);margin:14px 0;padding-top:14px">
+          <div class="hd">
+            <span>在线升级与策略</span>
+            <div class="right">
+              <a class="btn" id="upg-release-link" href="https://github.com/jiema123/URnetworkProxy/releases" target="_blank" rel="noopener" style="padding:4px 9px;font-size:11.5px;text-decoration:none">Release 页面</a>
+            </div>
+          </div>
+          <div class="kv"><span>GitHub 最新版本</span><b id="upg-latest">未检查</b></div>
+          <div class="kv"><span>上次检查时间</span><b id="upg-checked-at">—</b></div>
+          <div class="kv"><span>匹配安装包</span><b id="upg-asset">—</b></div>
+          <div class="row" style="margin-top:10px">
+            <button class="btn" id="upg-check">检查更新</button>
+            <button class="btn" id="upg-apply">立即升级</button>
+            <button class="btn p" id="upg-reload" style="display:none">刷新页面</button>
+          </div>
+          <div id="upg-progress-wrap" style="display:none;margin-top:10px">
+            <div class="kv"><span id="upg-stage">准备中…</span><b id="upg-pct">0%</b></div>
+            <div class="bar" style="margin-top:4px"><i id="upg-bar"></i></div>
+          </div>
+          <div class="err" id="upg-msg"></div>
+          <details class="adv" id="upg-notes-box" style="margin-top:10px;display:none">
+            <summary>查看发布说明摘要</summary>
+            <div class="advbody"><pre id="upg-notes">暂无说明</pre></div>
+          </details>
+
+          <div class="field" style="border-top:1px solid var(--line);margin-top:14px;padding-top:14px">
+            <label>升级策略</label>
+            <div class="row" style="margin-bottom:8px">
+              <label class="chk"><input type="checkbox" id="upg-auto" checked><span>后台自动检查新版本（仅提示，不自动重启代理）</span></label>
+              <label class="chk"><input type="checkbox" id="upg-backup" checked><span>替换前自动保留 .bak 备份</span></label>
+            </div>
+            <div class="cols2">
+              <div class="field">
+                <label>检查间隔（小时，1-168）</label>
+                <input id="upg-interval" type="number" min="1" max="168" value="24" style="width:100%">
+              </div>
+              <div class="field">
+                <label>GitHub 下载镜像前缀（可选，留空直连）</label>
+                <input id="upg-mirror" placeholder="例如 https://ghproxy.example.com/" style="width:100%">
+              </div>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn" id="upg-save-pol">保存策略</button>
+              <span class="muted" id="upg-pol-msg"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hd" style="border-top:1px solid var(--line);padding-top:14px"><span>凭据与地址</span><div class="right"><span class="muted" id="tokeninfo"></span></div></div>
         <div class="advbody" style="display:grid;gap:14px">
           <div class="field">
             <label>对外地址（手机 / 远端要用哪个地址）</label>
@@ -2100,7 +2773,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
             <label>或者用账号密码向官方接口换凭据</label>
             <div class="cols2"><input id="uauser" placeholder="账号（邮箱/用户 ID）"><input id="uapass" type="password" placeholder="密码" autocomplete="off"></div>
             <div class="row" style="margin-top:8px">
-              <label class="chk"><input type="checkbox" id="remember"><span>记住，快过期时自动续期</span></label>
+              <label class="chk"><input type="checkbox" id="remember"><span>记住账号密码，JWT 接口续期失败时作为备用</span></label>
               <button class="btn" id="dologin" style="margin-left:auto">账号登录</button>
             </div>
           </div>
@@ -2125,9 +2798,11 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
 <div class="ballmenu" id="ballmenu">
   <div class="t">快捷操作</div>
   <div class="row"><span class="chip" id="bm-status">—</span><span class="muted" id="bm-region">—</span></div>
+  <div class="muted" id="bm-acct" style="font-size:11.5px;margin-top:6px">账号：—</div>
   <div class="row">
     <button class="btn p" id="bm-toggle" style="flex:1">启动</button>
     <button class="btn" id="bm-node" style="flex:1">节点</button>
+    <button class="btn" id="bm-accounts" style="flex:1">账号</button>
   </div>
 </div>
 <script>
@@ -2136,11 +2811,14 @@ function $(id){return document.getElementById(id)}
 function setText(id,v){var e=$(id); if(e) e.textContent=v}
 function setHTML(id,v){var e=$(id); if(e) e.innerHTML=v}
 async function get(u){var r=await fetch(u); if(r.status===401){location.href='/login';throw new Error('401')} return r.json()}
-async function post(u,b){var r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}); if(r.status===401){location.href='/login';throw new Error('401')} return r.json()}
+async function req(m,u,b){var o={method:m}; if(b!==undefined){o.headers={'Content-Type':'application/json'};o.body=JSON.stringify(b)} var r=await fetch(u,o); if(r.status===401){location.href='/login';throw new Error('401')} return r.json()}
+function post(u,b){return req('POST',u,b||{})}
+async function postWithStatus(u,b){var r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});if(r.status===401){location.href='/login';throw new Error('401')}var data={};try{data=await r.json()}catch(e){}return {status:r.status,data:data}}
 function fmtUp(s){if(s==null||s<0) return '—'; var h=Math.floor(s/3600),m=Math.floor(s%3600/60); return (h?h+'h ':'')+m+'m'}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 
-var TITLES={dash:'仪表盘',regions:'地区',node:'节点',settings:'设置'};
+var TITLES={dash:'仪表盘',regions:'地区',node:'节点',hosted:'住宅出口',accounts:'账号管理',settings:'设置'};
+var ACCT={activeAccountId:'',policy:null,accounts:[]}, acctSwitching=false, lastActiveAcctKey='';
 function showView(v){
   var i, vs=document.querySelectorAll('.view');
   for(i=0;i<vs.length;i++) vs[i].classList.remove('on');
@@ -2151,6 +2829,9 @@ function showView(v){
   try{ localStorage.setItem('urnetdView', v); }catch(e){}
   if(v==='node'){ lastNodeKey=''; paintNode(); }
   if(v==='dash'){ paintQuick(); }
+  if(v==='accounts'){ loadAccounts(); }
+  if(v==='hosted'){ hostedRefresh(); huntRefresh(); }
+  if(v==='settings'){ loadUpgradeStatus(); }
 }
 
 var QUICK=['Japan','United States','Singapore','Germany'];
@@ -2193,12 +2874,23 @@ function paint(){
   buildHosts(); paintRegions(); paintNode();
   var bm=$('bm-status'); if(bm){ bm.className='chip '+(online?'ok':'bad'); bm.textContent=online?'运行中':'未运行'; }
   setText('bm-region', S.country||'');
+  setText('bm-acct', '账号：'+(S.activeAccount||S.activeAccountId||'未设置'));
   setText('bm-toggle', online?'停止':'启动');
   setText('region-count', S.regionCount?('共 '+S.regionCount+' 个地区'):'');
   paintAuth();
+  paintTopAccount();
+  setText('hosted-acct', S.activeAccount?(S.activeAccount+' ('+S.activeAccountId+')'):(S.activeAccountId||'默认'));
+  var curAcctKey=(S.activeAccountId||'')+'|'+(S.accountCount||0);
+  if(curAcctKey!==lastActiveAcctKey){
+    lastActiveAcctKey=curAcctKey;
+    loadAccounts();
+    loadToken();
+    loadRegions(false);
+  }
   setText('ver', S.version?('v'+S.version):'—');
   setText('ver2', S.version?('v'+S.version):'—');
-  setText('plat', S.platform||'—');
+  setText('plat', S.platform?(S.platform+(UPG&&UPG.arch?(' / '+UPG.arch):'')):'—');
+  paintUpgradeBadge((UPG&&UPG.hasUpdate)||(S&&S.hasUpdate));
 }
 function buildHosts(){
   if(!S.addrs) return;
@@ -2284,7 +2976,7 @@ async function loadToken(){
   try{
     var t=await get('/api/token');
     if(t.userAuth){ if($('uauser')) $('uauser').value=t.userAuth; if($('remember')) $('remember').checked=true; }
-    var auto=t.hasCred?'　· 已存账号，将自动续期':'';
+    var auto=t.hasCred?'　· 官方续期失败时可用已存账号回退':'　· 将尝试官方 JWT 自动续期';
     var box=$('tokeninfo');
     if(box){
       if(t.error){ box.textContent='凭据: 读不到 —— '+t.error; box.style.color='#ff9d9d'; }
@@ -2377,7 +3069,7 @@ on('savetoken','click',async function(){
   try{
     var r=await post('/api/token',{token:t});
     if(r.error){ setText('err', r.error); b.textContent='失败'; }
-    else { b.textContent='已更新'; $('token').value=''; setText('tokeninfo','已更新至 '+r.expiresAt); loadToken(); setTimeout(poll,1500); }
+    else { b.textContent='已更新'; $('token').value=''; setText('tokeninfo','已更新至 '+r.expiresAt); loadToken(); loadAccounts(); setTimeout(poll,1500); }
   }catch(e){ b.textContent='失败'; }
   setTimeout(function(){b.textContent=old},1600);
 });
@@ -2388,7 +3080,7 @@ on('docode','click',async function(){
   try{
     var r=await post('/api/auth-code',{code:c});
     if(r.error){ setText('err','授权码登录失败: '+r.error); b.textContent='失败'; }
-    else { b.textContent='已登录'; $('authcode').value=''; setText('err','登录成功，凭据至 '+r.expiresAt+'，代理重启中…'); loadToken(); setTimeout(poll,1500); }
+    else { b.textContent='已登录'; $('authcode').value=''; setText('err','登录成功，凭据至 '+r.expiresAt+'，代理重启中…'); loadToken(); loadAccounts(); setTimeout(poll,1500); }
   }catch(e){ b.textContent='失败'; }
   setTimeout(function(){b.textContent=old},1800);
 });
@@ -2400,7 +3092,7 @@ on('dologin','click',async function(){
   try{
     var r=await post('/api/login-cred',{userAuth:ua,password:pw,remember:$('remember').checked});
     if(r.error){ setText('err','登录失败: '+r.error); b.textContent='失败'; }
-    else { b.textContent='已登录'; $('uapass').value=''; setText('err','登录成功，凭据至 '+r.expiresAt); loadToken(); setTimeout(poll,1500); }
+    else { b.textContent='已登录'; $('uapass').value=''; setText('err','登录成功，凭据至 '+r.expiresAt); loadToken(); loadAccounts(); setTimeout(poll,1500); }
   }catch(e){ b.textContent='失败'; }
   setTimeout(function(){b.textContent=old},1800);
 });
@@ -2409,9 +3101,588 @@ on('shutdown','click',async function(){
   try{ await fetch('/api/shutdown',{method:'POST'}); }catch(e){}
   document.body.innerHTML='<div style="padding:80px 20px;text-align:center;color:#8b8e95;font-size:14px">服务已停止，可以关闭这个页面了。<br><span style="font-size:12px">重新打开控制台：双击 URnetwork Console.app</span></div>';
 });
+var HOSTED=null, HUNT=null;
+var HOSTED_EXCLUDED=[], HOSTED_COUNTRY='', HOSTED_PROVIDERS=[], lastHostedFormKey='', lastHostedQRKey='';
+function hostedError(msg,isInfo){
+  if(msg && !isInfo && /limit|额度|代理|1 分钟|429/i.test(msg)) msg+='（提示：若此账号托管额度受限，可在右上角或「账号」页手动切换其他账号）';
+  var cls='err'+(msg?(isInfo?' ok':' bad'):'');
+  ['hosted-error','hosted-cand-error'].forEach(function(id){
+    var el=$(id);
+    if(!el) return;
+    el.className=cls;
+    el.textContent=msg||'';
+  });
+}
+function hostedComposeFlags(){
+  var flags=$('hosted-flags').value.trim();
+  if(flags) return flags;
+  var parts=[];
+  if($('hosted-residential').checked) parts.push('residential');
+  if($('hosted-proxy-flag').checked) parts.push('proxy');
+  if($('hosted-vpn-flag').checked) parts.push('vpn');
+  if($('hosted-tor-flag').checked) parts.push('tor');
+  if($('hosted-hosting-flag').checked) parts.push('hosting');
+  if($('hosted-blacklist-flag').checked) parts.push('blacklist');
+  flags=parts.join(',');
+  if(flags) $('hosted-flags').value=flags;
+  return flags;
+}
+function hostedReputationBody(cand){
+  var ping=$('hosted-ping0').value,shared=$('hosted-shared').value,scam=$('hosted-scam').value;
+  var body={ping0:ping===''?null:Number(ping),shared:shared===''?null:Number(shared),scamalytics:scam===''?null:Number(scam),flags:hostedComposeFlags(),residential:$('hosted-residential').checked,proxy:$('hosted-proxy-flag').checked,vpn:$('hosted-vpn-flag').checked,tor:$('hosted-tor-flag').checked,hosting:$('hosted-hosting-flag').checked,blacklist:$('hosted-blacklist-flag').checked};
+  if(cand&&cand.accountId) body.accountId=cand.accountId;
+  return body;
+}
+function hostedDisplayCandidate(){
+  if(HUNT && HUNT.status==='awaiting_review' && HUNT.candidate && HUNT.candidate.clientId){
+    var c=HUNT.candidate;
+    var sameAcct=HOSTED && HOSTED.accountId===c.accountId && HOSTED.managed && HOSTED.managed.clientId===c.clientId;
+    return {
+      accountId: c.accountId||'',
+      accountAlias: c.accountAlias||c.accountId||'',
+      providerId: c.providerId||'',
+      proxyId: c.proxyId||'',
+      clientId: c.clientId||'',
+      country: c.country||'',
+      httpsProxyUrl: sameAcct ? (HOSTED.managed.httpsProxyUrl||'') : '',
+      checks: c.checks||[],
+      kept: !!c.kept,
+      ping0Score: c.ping0Score,
+      ping0Shared: c.ping0Shared,
+      scamScore: c.scamScore,
+      scamFlags: c.scamFlags,
+      scamResidential: !!c.scamResidential,
+      scamProxy: !!c.scamProxy,
+      scamVpn: !!c.scamVpn,
+      scamTor: !!c.scamTor,
+      scamHosting: !!c.scamHosting,
+      scamBlacklist: !!c.scamBlacklist,
+      fromHunt: true
+    };
+  }
+  var p=HOSTED&&HOSTED.managed;
+  if(p && p.clientId){
+    return {
+      accountId: (HOSTED&&HOSTED.accountId)||'',
+      accountAlias: (S&&S.activeAccount)||(HOSTED&&HOSTED.accountId)||'当前账号',
+      providerId: p.providerId||'',
+      proxyId: p.proxyId||'',
+      clientId: p.clientId||'',
+      country: p.country||'',
+      httpsProxyUrl: p.httpsProxyUrl||'',
+      checks: p.checks||[],
+      kept: !!p.kept,
+      ping0Score: p.ping0Score,
+      ping0Shared: p.ping0Shared,
+      scamScore: p.scamScore,
+      scamFlags: p.scamFlags,
+      scamResidential: !!p.scamResidential,
+      scamProxy: !!p.scamProxy,
+      scamVpn: !!p.scamVpn,
+      scamTor: !!p.scamTor,
+      scamHosting: !!p.scamHosting,
+      scamBlacklist: !!p.scamBlacklist,
+      fromHunt: false
+    };
+  }
+  return null;
+}
+function hostedReadiness(){
+  var p=hostedDisplayCandidate();
+  $('hosted-current-card').style.display=(p&&p.clientId)?'block':'none';
+  if(HOSTED && HOSTED.managed && HOSTED.managed.clientId){
+    var m=HOSTED.managed;
+    setText('hosted-owned',(m.kept?'已保留 · ':'测试中 · ')+m.country+' · client '+m.clientId);
+  }else{
+    setText('hosted-owned','无');
+  }
+  if(!p||!p.clientId){ lastHostedFormKey=''; lastHostedQRKey=''; return; }
+  var sameAcct=!HOSTED || !HOSTED.accountId || p.accountId===HOSTED.accountId;
+  setText('hosted-cand-acct', (p.accountAlias||p.accountId||'—') + (p.accountId?' ('+p.accountId+')':'') + (sameAcct?'':' · 多账号筛选命中（未切主 SOCKS5）'));
+  setText('hosted-provider-id',p.providerId||'—'); setText('hosted-proxy-id',p.proxyId||'—');
+  setText('hosted-current',p.httpsProxyUrl||(p.fromHunt?'保留后点击“复制 HTTPS URL”或“下载 Clash 配置”获取（凭据仅存本机 0600 配置）':'接口未返回 HTTPS URL'));
+  $('hosted-ping-link').href=p.checks&&p.checks.length?'https://ping0.cc/ip/'+encodeURIComponent(p.checks[0].ip):'https://ping0.cc/';
+  $('hosted-scam-link').href=p.checks&&p.checks.length?'https://scamalytics.com/ip/'+encodeURIComponent(p.checks[0].ip):'https://scamalytics.com/';
+  setText('hosted-checks',p.checks&&p.checks.length?JSON.stringify(p.checks,null,2):'暂无检测结果');
+  var formKey=(p.accountId||'')+'|'+p.clientId;
+  if(formKey!==lastHostedFormKey){
+    lastHostedFormKey=formKey;
+    $('hosted-ping0').value=p.ping0Score==null?'':p.ping0Score; $('hosted-shared').value=p.ping0Shared==null?'':p.ping0Shared; $('hosted-scam').value=p.scamScore==null?'':p.scamScore; $('hosted-flags').value=p.scamFlags||'';
+    $('hosted-residential').checked=!!p.scamResidential; $('hosted-proxy-flag').checked=!!p.scamProxy; $('hosted-vpn-flag').checked=!!p.scamVpn; $('hosted-tor-flag').checked=!!p.scamTor; $('hosted-hosting-flag').checked=!!p.scamHosting; $('hosted-blacklist-flag').checked=!!p.scamBlacklist;
+  }
+  var keptEl=$('hosted-kept-chip'); if(keptEl) keptEl.style.display=p.kept?'inline-flex':'none';
+  $('hosted-test-initial').disabled=!!p.fromHunt||(p.checks&&p.checks.length>0);
+  $('hosted-test-delayed').disabled=!!p.fromHunt||!(p.checks&&p.checks.length===3);
+  var acctQ=p.accountId?('accountId='+encodeURIComponent(p.accountId)):'';
+  var clashUrl='/api/hosted/clash.yaml?client=clash'+(acctQ?('&'+acctQ):'');
+  var flclashUrl='/api/hosted/clash.yaml?client=flclash'+(acctQ?('&'+acctQ):'');
+  $('hosted-copy').disabled=!p.kept;
+  if($('hosted-copy-sr')) $('hosted-copy-sr').disabled=!p.kept;
+  if($('hosted-push-sr')) $('hosted-push-sr').disabled=!p.kept||$('hosted-push-sr').getAttribute('data-busy')==='1';
+  if($('hosted-push-clash')) $('hosted-push-clash').disabled=!p.kept||$('hosted-push-clash').getAttribute('data-busy')==='1';
+  if($('hosted-push-flclash')) $('hosted-push-flclash').disabled=!p.kept||$('hosted-push-flclash').getAttribute('data-busy')==='1';
+  $('hosted-clash').href=clashUrl;
+  $('hosted-clash').style.pointerEvents=p.kept?'auto':'none'; $('hosted-clash').style.opacity=p.kept?'1':'.5';
+  if($('hosted-flclash')){
+    $('hosted-flclash').href=flclashUrl;
+    $('hosted-flclash').style.pointerEvents=p.kept?'auto':'none'; $('hosted-flclash').style.opacity=p.kept?'1':'.5';
+  }
+  var qrBox=$('hosted-qr-box');
+  var qrKey=(p.accountId||'')+'|'+p.clientId+'|'+(p.kept?'1':'0');
+  if(p.kept){
+    if(qrBox) qrBox.style.display='block';
+    if(qrKey!==lastHostedQRKey){
+      lastHostedQRKey=qrKey;
+      var qImg=$('hosted-qr');
+      if(qImg){ qImg.src='/api/hosted/qr?'+(acctQ?(acctQ+'&'):'')+'t='+Date.now(); }
+      loadHostedShadowrocketURI(p.accountId||'', qrKey);
+    }
+  }else{
+    lastHostedQRKey='';
+    if(qrBox) qrBox.style.display='none';
+    setText('hosted-sr-uri','—');
+    var qImg2=$('hosted-qr'); if(qImg2) qImg2.removeAttribute('src');
+  }
+}
+async function hostedRefresh(keepMsg){
+  try{HOSTED=await get('/api/hosted/status');if(HOSTED.error)throw new Error(HOSTED.error);setText('hosted-count',(HOSTED.activeCount||0)+' / '+(HOSTED.freeActiveCap||1)+'（免费名额）');setText('hosted-rate',(HOSTED.createsLastMinute||0)+' / '+(HOSTED.freeCreatePerMinute||5));hostedReadiness();if(keepMsg!==true)hostedError('');document.querySelectorAll('[data-hosted-create]').forEach(function(b){b.disabled=(HOSTED.activeCount||0)>0||!!(HOSTED.managed&&HOSTED.managed.clientId)})}
+  catch(e){hostedError(e.message||'读取额度失败');setText('hosted-count','读取失败')}
+}
+async function hostedLoadLocations(){try{var out=await get('/api/hosted/locations');var select=$('hosted-country'), hSelect=$('hunt-country');(out.locations||[]).forEach(function(l){var label=l.name+' · '+l.countryCode+' · '+l.count;var o=document.createElement('option');o.value=l.countryCode;o.textContent=label;select.appendChild(o);if(hSelect){var o2=document.createElement('option');o2.value=l.countryCode;o2.textContent=label;hSelect.appendChild(o2);}})}catch(e){hostedError(e.message||'读取国家列表失败')}}
+on('hosted-refresh','click',hostedRefresh);
+async function hostedLoadProviders(next){var cc=$('hosted-country').value;if(!cc){hostedError('先选目标国家');return}if(!next){HOSTED_EXCLUDED=[];HOSTED_PROVIDERS=[];HOSTED_COUNTRY=cc;setText('hosted-providers','查询中…')}else if(cc!==HOSTED_COUNTRY){hostedError('目标国家已改变，请点“查询候选”开始新一轮');return}$('hosted-more').disabled=true;hostedError('');try{var q='/api/hosted/providers?country='+encodeURIComponent(cc);if(HOSTED_EXCLUDED.length)q+='&exclude='+encodeURIComponent(HOSTED_EXCLUDED.join(','));var data=await get(q);var ps=data.providers||[];ps.forEach(function(p){if(p.client_id&&HOSTED_EXCLUDED.indexOf(p.client_id)<0)HOSTED_EXCLUDED.push(p.client_id);HOSTED_PROVIDERS.push(p)});if(!ps.length&&!next){setText('hosted-providers','当前国家没有返回候选');return}var html='<div class="muted" style="margin-bottom:8px">已排除 '+HOSTED_EXCLUDED.length+' 个 provider</div><div style="overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th align="left">Provider ID</th><th>Tier</th><th>国家 / 城市</th><th>估计速度</th><th>平台信誉记录</th><th></th></tr></thead><tbody>';HOSTED_PROVIDERS.forEach(function(p){html+='<tr><td style="padding:8px 4px;word-break:break-all">'+esc(p.client_id)+'</td><td align="center">'+esc(p.tier)+'</td><td>'+esc(p.country||'')+' '+esc(p.city||'')+'</td><td align="center">'+(p.has_estimated_bytes_per_second?Math.round(p.estimated_bytes_per_second/1024)+' KiB/s':'未测')+'</td><td>'+esc(p.reputation_failed||'无记录')+'</td><td><button class="btn" data-hosted-create="'+esc(p.client_id)+'">创建测试代理</button></td></tr>'});html+='</tbody></table></div>';setHTML('hosted-providers',html);$('hosted-more').disabled=ps.length===0;hostedRefresh()}catch(e){hostedError(e.message||'provider 查询失败')}}
+on('hosted-search','click',function(){hostedLoadProviders(false)});
+on('hosted-more','click',function(){hostedLoadProviders(true)});
+on('hosted-providers','click',async function(e){var b=e.target.closest('[data-hosted-create]');if(!b)return;if(!confirm('将创建一条 HTTPS 托管测试代理，占用免费账号唯一名额。现有代理不会被修改。继续？'))return;b.disabled=true;hostedError('创建测试代理中…',true);try{var r=await post('/api/hosted/create',{providerId:b.getAttribute('data-hosted-create'),country:$('hosted-country').value});if(r.error)throw new Error(r.error);await hostedRefresh(true);hostedError('已创建；URL 凭据仅写入本机权限受限配置。',true)}catch(e){hostedError(e.message||'创建失败');b.disabled=false}});
+async function hostedTest(phase){hostedError(phase==='initial'?'正在通过候选代理连续查询 3 次…':'正在进行间隔复测…',true);try{var r=await post('/api/hosted/test',{phase:phase});if(r.error)throw new Error(r.error);await hostedRefresh(true);hostedError('测试完成；核对国家和 IP 是否一致，再人工查 Ping0 / Scamalytics。',true)}catch(e){hostedError(e.message||'测试失败')}}
+on('hosted-test-initial','click',function(){hostedTest('initial')});on('hosted-test-delayed','click',function(){hostedTest('delayed')});
+on('hosted-save-reputation','click',async function(){var cand=hostedDisplayCandidate();try{var body=hostedReputationBody(cand);var r=await post('/api/hosted/reputation',body);if(r.error)throw new Error(r.error);lastHostedFormKey='';await Promise.all([hostedRefresh(true),huntRefresh()]);hostedError('已保存人工检测记录。',true)}catch(e){hostedError(e.message||'保存失败')}});
+on('hosted-keep','click',async function(){var cand=hostedDisplayCandidate();try{var repBody=hostedReputationBody(cand);var repRes=await post('/api/hosted/reputation',repBody);if(repRes.error)throw new Error(repRes.error);var body={};if(cand&&cand.accountId)body.accountId=cand.accountId;var res=await postWithStatus('/api/hosted/keep',body);if(res.status===409){var errMsg=(res.data&&res.data.error)||'候选尚未通过门槛';hostedError(errMsg);var canForce=!/没有本工具创建的测试代理|需完成首次|出口 IP 测试不完整|6 次出口测试中存在失败/.test(errMsg);if(canForce&&confirm(errMsg+'\n\n是否忽略 Ping0/Scamalytics 门槛，强制保留这条已通过 6 次测速的候选（可立即导出 Shadowrocket / Clash）？')){body.force=true;res=await postWithStatus('/api/hosted/keep',body);if(res.status>=400||(res.data&&res.data.error))throw new Error((res.data&&res.data.error)||'强制保留失败')}else{return}}else if(res.status>=400||(res.data&&res.data.error)){throw new Error((res.data&&res.data.error)||'候选尚未通过门槛')}lastHostedFormKey='';await Promise.all([hostedRefresh(true),huntRefresh()]);hostedError('候选已保留，可以复制到 Shadowrocket 或下载 Clash 配置。',true)}catch(e){hostedError(e.message||'候选尚未通过门槛')}});
+on('hosted-remove','click',async function(){if(!confirm('仅删除 urnetd 本工具创建的这条测试代理。此操作不可撤销，继续？'))return;var cand=hostedDisplayCandidate();try{var body={};if(cand&&cand.accountId)body.accountId=cand.accountId;var r=await post('/api/hosted/remove',body);if(r.error)throw new Error(r.error);lastHostedFormKey='';await Promise.all([hostedRefresh(true),huntRefresh()]);hostedError('本工具创建的测试代理已删除。',true)}catch(e){hostedError(e.message||'清理失败')}});
+function hostedQueryForCand(cand){
+  return (cand&&cand.accountId)?('?accountId='+encodeURIComponent(cand.accountId)):'';
+}
+async function loadHostedShadowrocketURI(acctId, expectedKey){
+  try{
+    var u='/api/hosted/shadowrocket'+(acctId?'?accountId='+encodeURIComponent(acctId):'');
+    var r=await get(u);
+    if(lastHostedQRKey!==expectedKey) return;
+    if(r && !r.error){ setText('hosted-sr-uri', r.uri||r.httpsProxyUrl||'—'); }
+  }catch(e){}
+}
+function bindHostedPush(id, endpoint, label, confirmText){
+  var b=$(id); if(!b) return;
+  b.addEventListener('click',async function(){
+    var cand=hostedDisplayCandidate();
+    if(!cand||!cand.kept){ hostedError('只有通过检查并保留的候选才能导入配置'); return; }
+    if(confirmText && !confirm(confirmText)) return;
+    b.setAttribute('data-busy','1');
+    b.disabled=true; b.textContent='发送中…';
+    try{
+      var res=await postWithStatus(endpoint+hostedQueryForCand(cand), {});
+      if(res.status<400 && res.data && res.data.ok){
+        b.textContent='已发送，去弹窗确认';
+        hostedError(res.data.subUrl?('订阅地址: '+res.data.subUrl):'已推送到 Shadowrocket，请在弹窗中确认添加节点。', true);
+      }else{
+        b.textContent='导入失败';
+        hostedError((res.data&&res.data.error)||'导入失败');
+      }
+    }catch(e){
+      b.textContent='导入失败';
+      hostedError(e.message||'导入失败');
+    }
+    setTimeout(function(){
+      b.removeAttribute('data-busy');
+      b.textContent=label;
+      var c2=hostedDisplayCandidate();
+      b.disabled=!(c2&&c2.kept);
+    },2500);
+  });
+}
+on('hosted-copy','click',async function(){var cand=hostedDisplayCandidate();try{var u='/api/hosted/shadowrocket'+hostedQueryForCand(cand);var r=await get(u);if(r.error)throw new Error(r.error);await navigator.clipboard.writeText(r.httpsProxyUrl);hostedError('HTTPS URL 已复制；在 Shadowrocket 新增 HTTPS Proxy，不会切换当前连接。',true)}catch(e){hostedError(e.message||'复制失败')}});
+on('hosted-copy-sr','click',async function(){var cand=hostedDisplayCandidate();try{var u='/api/hosted/shadowrocket'+hostedQueryForCand(cand);var r=await get(u);if(r.error)throw new Error(r.error);await navigator.clipboard.writeText(r.uri||r.httpsProxyUrl);hostedError('Shadowrocket 链接已复制；可在 Shadowrocket 通过 URL 添加，不会切换当前连接。',true)}catch(e){hostedError(e.message||'复制失败')}});
+bindHostedPush('hosted-push-sr','/api/hosted/push-shadowrocket','导入 Shadowrocket','');
+bindHostedPush('hosted-push-clash','/api/hosted/push-clash','导入 Clash Verge','会把当前住宅出口节点订阅加进 Clash Verge 并切换为当前配置（含内置 Shadowrocket 黑名单分流与约 7.6 万条去广告规则）。\n原配置不会被删除，之后可以切回去。继续？');
+bindHostedPush('hosted-push-flclash','/api/hosted/push-flclash','导入 FlClash','会把当前住宅出口节点订阅加进 FlClash 并切换为当前配置（含内置 Shadowrocket 黑名单分流与约 7.6 万条去广告规则）。\n原配置不会被删除，之后可以切回去。继续？');
+on('hosted-goto-acct','click',function(){showView('accounts')});
+
+function huntPhaseLabel(st,ph){
+  var sm={idle:'空闲',running:'筛选中',awaiting_review:'待人工终审',stopped:'已停止',failed:'已结束(未通过)'};
+  var pm={searching_providers:'查询候选 provider',creating_proxy:'创建测试代理',initial_testing:'初测 3 次中',cleaning_up:'淘汰清理中',rate_limited_wait:'限频冷却等待',waiting_delayed:'等待 10 分钟复测',delayed_testing:'间隔复测 3 次中'};
+  if(st==='running') return pm[ph]||ph||'运行中';
+  return sm[st]||st||'空闲';
+}
+function huntFmtSec(sec){
+  if(sec==null||sec<=0) return '—';
+  var m=Math.floor(sec/60), s=sec%60;
+  return (m>0?(m+'m '):'')+s+'s';
+}
+function huntUpdateCountdown(){
+  if(!HUNT||HUNT.status!=='running'){ setText('hunt-countdown','—'); return; }
+  var target=HUNT.waitUntil||HUNT.nextCheckAt;
+  if(!target){ setText('hunt-countdown','—'); return; }
+  var rem=Math.max(0,Math.ceil((new Date(target).getTime()-Date.now())/1000));
+  setText('hunt-countdown', (HUNT.phase==='rate_limited_wait'?'限频等待 ':'复测倒计时 ')+huntFmtSec(rem));
+}
+function huntPaint(){
+  var chip=$('hunt-status-chip');
+  if(!HUNT){
+    if(chip){ chip.className='chip'; chip.textContent='空闲'; }
+    return;
+  }
+  var st=HUNT.status||'idle';
+  var running=st==='running';
+  if(chip){
+    chip.className='chip '+(st==='awaiting_review'?'ok':(running?'warn':(st==='failed'?'bad':'')));
+    var cm={idle:'空闲',running:'运行中',awaiting_review:'待人工终审',stopped:'已停止',failed:'失败'};
+    chip.textContent=cm[st]||st;
+  }
+  setText('hunt-phase', huntPhaseLabel(st, HUNT.phase));
+  var maxC=(HUNT.config&&HUNT.config.maxCandidates)||0;
+  setText('hunt-progress', (HUNT.triedCount||0)+(maxC?(' / '+maxC):'')+' 次尝试 · '+(HUNT.rejectedCount||0)+' 淘汰 · '+(HUNT.excludedCount||0)+' 排除');
+  setText('hunt-account', HUNT.currentAccount ? (HUNT.currentAccount+(HUNT.currentAccountID?' ('+HUNT.currentAccountID+')':'')) : '—');
+  huntUpdateCountdown();
+  setText('hunt-msg', HUNT.message||'');
+  setText('hunt-error', HUNT.lastError||'');
+  if($('hunt-start')) $('hunt-start').disabled=running;
+  if($('hunt-stop')) $('hunt-stop').disabled=!running;
+  if($('hunt-country')) $('hunt-country').disabled=running;
+  if($('hunt-max-cand')) $('hunt-max-cand').disabled=running;
+  if($('hunt-max-lat')) $('hunt-max-lat').disabled=running;
+  if($('hunt-multi')) $('hunt-multi').disabled=running;
+  var rbox=$('hunt-review-box');
+  if(rbox){
+    if(st==='awaiting_review' && HUNT.candidate){
+      var c=HUNT.candidate;
+      rbox.style.display='block';
+      setText('hunt-review-acct', '所属账号：'+(c.accountAlias||c.accountId)+' ('+c.accountId+')'+(c.kept?' · 已保留':''));
+      setText('hunt-review-ip', (c.ip||'—')+(c.exitCountryCode?' ('+c.exitCountryCode+')':''));
+      setText('hunt-review-net', (c.exitCountry||'')+(c.city?' · '+c.city:'')+(c.asn?' · AS'+c.asn:'')+(c.isp?' · '+c.isp:''));
+      setText('hunt-review-perf', (c.passedChecks||6)+'/6 通过 · 平均 '+(c.avgLatencyMs||0)+' ms · 最大 '+(c.maxLatencyMs||0)+' ms · 最小下载 '+Math.round((c.minDownloadBytes||0)/1024)+' KiB');
+      if($('hunt-ping-link')) $('hunt-ping-link').href=c.ping0Url||'https://ping0.cc/';
+      if($('hunt-scam-link')) $('hunt-scam-link').href=c.scamalyticsUrl||'https://scamalytics.com/';
+    }else{
+      rbox.style.display='none';
+    }
+  }
+  var rejLines=[];
+  (HUNT.skippedAccounts||[]).forEach(function(s){ rejLines.push('[跳过账号] '+s); });
+  (HUNT.rejections||[]).slice().reverse().forEach(function(r){
+    rejLines.push('['+(r.phase||'')+'] '+r.clientId+(r.accountAlias?' ('+r.accountAlias+')':'')+' -> '+r.reason+(r.ip?' [IP '+r.ip+(r.countryCode?'/'+r.countryCode:'')+']':''));
+  });
+  setText('hunt-rejections', rejLines.length?rejLines.join('\n'):'暂无淘汰记录');
+  hostedReadiness();
+}
+async function huntRefresh(){
+  try{
+    var prevStatus=HUNT&&HUNT.status;
+    HUNT=await get('/api/hosted/hunt');
+    huntPaint();
+    if(prevStatus==='running' && HUNT && HUNT.status!=='running'){ hostedRefresh(); }
+  }catch(e){}
+}
+on('hunt-start','click',async function(){
+  var cc=($('hunt-country')&&$('hunt-country').value)||($('hosted-country')&&$('hosted-country').value)||'';
+  if(!cc){ setText('hunt-error','请先选择目标国家'); return; }
+  setText('hunt-error','');
+  var body={
+    country:cc,
+    multiAccount:!!($('hunt-multi')&&$('hunt-multi').checked),
+    maxCandidates:Number($('hunt-max-cand')&&$('hunt-max-cand').value)||20,
+    maxLatencyMs:Number($('hunt-max-lat')&&$('hunt-max-lat').value)||0
+  };
+  try{
+    var r=await post('/api/hosted/hunt/start',body);
+    if(r.error) throw new Error(r.error);
+    HUNT=r.hunt;
+    huntPaint();
+  }catch(e){ setText('hunt-error',e.message||'启动自动筛选失败'); }
+});
+on('hunt-stop','click',async function(){
+  $('hunt-stop').disabled=true;
+  setText('hunt-msg','正在停止并清理未完成测试代理…');
+  try{
+    var r=await post('/api/hosted/hunt/stop',{});
+    if(r.error) throw new Error(r.error);
+    HUNT=r.hunt;
+    huntPaint();
+    await hostedRefresh();
+  }catch(e){ setText('hunt-error',e.message||'停止失败'); }
+});
+hostedLoadLocations();hostedRefresh();huntRefresh();
+setInterval(function(){
+  var hv=$('view-hosted');
+  if((hv&&hv.classList.contains('on')) || (HUNT&&HUNT.status==='running')){ huntRefresh(); }
+},2000);
+setInterval(huntUpdateCountdown,1000);
+
+function acctChipClass(st){
+  if(st==='healthy') return 'ok';
+  if(st==='expiring'||st==='rate_limited') return 'warn';
+  if(st==='expired'||st==='banned'||st==='error') return 'bad';
+  return '';
+}
+function acctStatusLabel(st){
+  var m={healthy:'健康',expiring:'快过期',expired:'已过期',rate_limited:'限流冷却',banned:'已封禁',error:'异常',unknown:'未知'};
+  return m[st]||st||'未知';
+}
+function setTopAcctErr(msg){
+  var el=$('top-acct-err'); if(!el) return;
+  el.textContent=msg||''; el.style.display=msg?'block':'none';
+}
+function paintTopAccount(){
+  var sel=$('top-acct-sel'), chip=$('top-acct-chip'), days=$('top-acct-days');
+  if(!sel) return;
+  var list=ACCT.accounts||[];
+  var activeId=ACCT.activeAccountId||(S&&S.activeAccountId)||'';
+  var curObj=null;
+  var sig=list.map(function(a){return a.id+':'+a.alias+':'+a.status+':'+a.daysLeft}).join('|');
+  if(sel.getAttribute('data-sig')!==sig){
+    sel.innerHTML='';
+    if(!list.length){
+      var o0=document.createElement('option'); o0.value=''; o0.textContent='无账号'; sel.appendChild(o0);
+    }else{
+      for(var i=0;i<list.length;i++){
+        var a=list[i], o=document.createElement('option');
+        o.value=a.id;
+        o.textContent=a.alias+(a.networkName&&a.networkName!==a.alias?' ('+a.networkName+')':'');
+        sel.appendChild(o);
+      }
+    }
+    sel.setAttribute('data-sig',sig);
+  }
+  for(var j=0;j<list.length;j++){ if(list[j].id===activeId){ curObj=list[j]; break; } }
+  if(activeId) sel.value=activeId;
+  sel.disabled=acctSwitching||list.length===0;
+  if(chip){
+    if(acctSwitching){ chip.className='chip warn'; chip.textContent='切换中…'; }
+    else if(curObj){ chip.className='chip '+acctChipClass(curObj.status); chip.textContent=acctStatusLabel(curObj.status); }
+    else { chip.className='chip'; chip.textContent='—'; }
+  }
+  if(days){
+    var dl=curObj?curObj.daysLeft:(S&&S.jwtDays!=null?S.jwtDays:-1);
+    days.textContent=dl>=0?(dl+' 天'):'—';
+  }
+}
+function paintPolicy(){
+  var p=ACCT.policy; if(!p) return;
+  if($('pol-enabled')) $('pol-enabled').checked=!!p.enabled;
+  if($('pol-strategy') && document.activeElement!==$('pol-strategy')) $('pol-strategy').value=p.strategy||'priority';
+  if($('pol-debounce') && document.activeElement!==$('pol-debounce')) $('pol-debounce').value=p.debounceSec||60;
+  if($('pol-probe') && document.activeElement!==$('pol-probe')) $('pol-probe').value=p.probeFailThreshold||3;
+  if($('pol-max10') && document.activeElement!==$('pol-max10')) $('pol-max10').value=p.maxSwitchesPer10Min||5;
+}
+function paintAccountsList(){
+  var box=$('acct-list'), list=ACCT.accounts||[];
+  setText('acct-summary-count', list.length+' 个账号');
+  if(!box) return;
+  if(!list.length){
+    setHTML('acct-list','<div class="muted" style="padding:10px 0">账号池为空，请在上方添加 URnetwork 账号。</div>');
+    return;
+  }
+  var html='<div style="display:grid;gap:10px">';
+  for(var i=0;i<list.length;i++){
+    var a=list[i];
+    var cdText='';
+    if(a.cooldownUntil){
+      var ms=new Date(a.cooldownUntil).getTime()-Date.now();
+      if(ms>0) cdText='冷却剩 '+Math.ceil(ms/60000)+' 分钟';
+    }
+    html+='<div style="background:#181a1f;border:1px solid '+(a.active?'rgba(59,130,246,.55)':'var(--line)')+';border-radius:12px;padding:12px">';
+    html+='<div class="row" style="margin-bottom:6px">';
+    html+='<b style="font-size:14px">'+esc(a.alias)+'</b>';
+    if(a.active) html+='<span class="chip ok">当前活跃</span>';
+    html+='<span class="chip '+acctChipClass(a.status)+'">'+esc(acctStatusLabel(a.status))+'</span>';
+    if(!a.enabled) html+='<span class="chip">已禁用自动池</span>';
+    html+='<span class="muted" style="margin-left:auto">优先级 #'+esc(a.priority)+'</span>';
+    html+='</div>';
+    html+='<div class="muted" style="line-height:1.7">';
+    html+='网络: '+esc(a.networkName||'—')+' · 来源: '+esc(a.source||'—')+(a.userAuth?' · 账号: '+esc(a.userAuth):'')+(a.finger?' · 指纹: '+esc(a.finger):'');
+    html+='<br>有效期: '+(a.daysLeft>=0?(esc(a.daysLeft)+' 天 ('+esc(a.expiresAt||'')+')'):'未知')+(a.hasCred?' · 已存续期备用凭据':'')+(cdText?' · <span style="color:#f7c46b">'+esc(cdText)+'</span>':'');
+    if(a.lastError) html+='<br><span style="color:#ff9d9d">最近错误'+(a.lastErrorCode?' ['+esc(a.lastErrorCode)+']':'')+': '+esc(a.lastError)+'</span>';
+    html+='</div>';
+    html+='<div class="row" style="margin-top:10px">';
+    html+='<button class="btn p" data-act="switch" data-id="'+esc(a.id)+'"'+(a.active||acctSwitching?' disabled':'')+'>'+(a.active?'使用中':'设为活跃')+'</button>';
+    html+='<button class="btn" data-act="check" data-id="'+esc(a.id)+'">校验/续期</button>';
+    html+='<button class="btn" data-act="toggle" data-id="'+esc(a.id)+'" data-en="'+(a.enabled?'1':'0')+'">'+(a.enabled?'移出自动池':'加入自动池')+'</button>';
+    html+='<button class="btn" data-act="up" data-id="'+esc(a.id)+'" data-pr="'+esc(a.priority)+'"'+(i===0?' disabled':'')+'>上移</button>';
+    html+='<button class="btn" data-act="down" data-id="'+esc(a.id)+'" data-pr="'+esc(a.priority)+'"'+(i===list.length-1?' disabled':'')+'>下移</button>';
+    html+='<button class="btn" data-act="rename" data-id="'+esc(a.id)+'" data-al="'+esc(a.alias)+'">改别名</button>';
+    if(a.status!=='healthy'||a.cooldownUntil||a.consecutiveFailures>0){
+      html+='<button class="btn" data-act="reset" data-id="'+esc(a.id)+'">重置健康</button>';
+    }
+    html+='<button class="btn d" data-act="del" data-id="'+esc(a.id)+'" data-al="'+esc(a.alias)+'" data-actv="'+(a.active?'1':'0')+'" style="margin-left:auto">删除</button>';
+    html+='</div></div>';
+  }
+  html+='</div>';
+  setHTML('acct-list',html);
+}
+async function loadAccounts(){
+  try{
+    var r=await get('/api/accounts');
+    if(r && !r.error){ ACCT=r; paintTopAccount(); paintPolicy(); paintAccountsList(); }
+  }catch(e){}
+}
+async function switchAccountTo(id){
+  if(!id||acctSwitching) return;
+  acctSwitching=true; setTopAcctErr(''); setText('acct-list-err','正在切换活跃账号并重启代理…'); paintTopAccount(); paintAccountsList();
+  try{
+    var r=await post('/api/accounts/switch',{id:id});
+    if(r.error) throw new Error(r.error);
+    setText('acct-list-err','');
+    await Promise.all([poll(),loadAccounts(),loadToken()]);
+    loadRegions(true); hostedRefresh();
+  }catch(e){
+    var msg='切换账号失败: '+(e.message||'未知错误');
+    setTopAcctErr(msg); setText('acct-list-err',msg);
+    await loadAccounts();
+  }finally{
+    acctSwitching=false; paintTopAccount(); paintAccountsList();
+  }
+}
+function updateAcctModeBox(){
+  var m=$('acct-mode')?$('acct-mode').value:'auth_code';
+  if($('acct-box-code')) $('acct-box-code').style.display=(m==='auth_code')?'block':'none';
+  if($('acct-box-pass')) $('acct-box-pass').style.display=(m==='password')?'block':'none';
+  if($('acct-box-token')) $('acct-box-token').style.display=(m==='token')?'block':'none';
+}
+on('acct-mode','change',updateAcctModeBox);
+on('top-acct-sel','change',function(){ switchAccountTo(this.value); });
+on('top-acct-manage','click',function(){ showView('accounts'); });
+on('acct-refresh','click',loadAccounts);
+on('acct-add-btn','click',async function(){
+  var b=this, m=$('acct-mode').value;
+  var body={
+    mode:m,
+    code:$('acct-code').value.trim(),
+    token:$('acct-token').value.trim(),
+    userAuth:$('acct-ua').value.trim(),
+    password:$('acct-pw').value,
+    alias:$('acct-alias').value.trim(),
+    priority:Number($('acct-prio').value)||1,
+    enabled:$('acct-add-enabled').checked,
+    remember:$('acct-remember').checked,
+    activate:$('acct-activate').checked
+  };
+  b.disabled=true; setText('acct-msg','提交中…');
+  try{
+    var r=await post('/api/accounts',body);
+    if(r.error) throw new Error(r.error);
+    $('acct-code').value=''; $('acct-token').value=''; $('acct-pw').value=''; $('acct-alias').value='';
+    setText('acct-msg','账号已保存：'+(r.account&&r.account.alias||''));
+    await Promise.all([poll(),loadAccounts(),loadToken()]);
+  }catch(e){
+    setText('acct-msg','添加失败: '+(e.message||'未知错误'));
+  }finally{ b.disabled=false; }
+});
+on('pol-save','click',async function(){
+  var b=this; b.disabled=true; setText('pol-msg','保存中…');
+  try{
+    var cur=ACCT.policy||{};
+    var body={
+      enabled:$('pol-enabled').checked,
+      strategy:$('pol-strategy').value,
+      debounceSec:Number($('pol-debounce').value)||60,
+      probeFailThreshold:Number($('pol-probe').value)||3,
+      cooldownBaseSec:cur.cooldownBaseSec||300,
+      cooldownMaxSec:cur.cooldownMaxSec||3600,
+      maxSwitchesPer10Min:Number($('pol-max10').value)||5
+    };
+    var r=await req('PUT','/api/accounts/policy',body);
+    if(r.error) throw new Error(r.error);
+    ACCT.policy=r.policy; paintPolicy();
+    setText('pol-msg','策略已保存');
+    setTimeout(function(){setText('pol-msg','')},2000);
+  }catch(e){ setText('pol-msg','保存失败: '+(e.message||'')); }
+  finally{ b.disabled=false; }
+});
+on('acct-check-all','click',async function(){
+  var b=this; b.disabled=true; setText('acct-list-err','正在校验全部账号…');
+  try{
+    var r=await post('/api/accounts/check',{});
+    if(r.error) throw new Error(r.error);
+    setText('acct-list-err','全部账号校验完成');
+    await loadAccounts();
+  }catch(e){ setText('acct-list-err','校验失败: '+(e.message||'')); }
+  finally{ b.disabled=false; }
+});
+on('acct-list','click',async function(e){
+  var b=e.target.closest('button[data-act]'); if(!b) return;
+  var act=b.getAttribute('data-act'), id=b.getAttribute('data-id');
+  setText('acct-list-err','');
+  if(act==='switch'){ switchAccountTo(id); return; }
+  if(act==='check'){
+    b.disabled=true; setText('acct-list-err','正在校验账号…');
+    try{
+      var rc=await post('/api/accounts/check',{id:id});
+      if(rc.error) throw new Error(rc.error);
+      await loadAccounts(); setText('acct-list-err','');
+    }catch(err){ setText('acct-list-err','校验失败: '+(err.message||'')); }
+    finally{ b.disabled=false; }
+    return;
+  }
+  if(act==='toggle'){
+    var en=b.getAttribute('data-en')!=='1';
+    try{
+      var rt=await req('PATCH','/api/accounts/'+encodeURIComponent(id),{enabled:en});
+      if(rt.error) throw new Error(rt.error);
+      await loadAccounts();
+    }catch(err){ setText('acct-list-err',err.message||'操作失败'); }
+    return;
+  }
+  if(act==='up'||act==='down'){
+    var list=ACCT.accounts||[], idx=-1;
+    for(var i=0;i<list.length;i++){ if(list[i].id===id){idx=i;break;} }
+    var swapIdx=act==='up'?idx-1:idx+1;
+    if(idx<0||swapIdx<0||swapIdx>=list.length) return;
+    var curA=list[idx], othA=list[swapIdx];
+    var pCur=othA.priority, pOth=curA.priority;
+    if(pCur===pOth){ pCur=act==='up'?Math.max(1,curA.priority-1):curA.priority+1; }
+    try{
+      await req('PATCH','/api/accounts/'+encodeURIComponent(curA.id),{priority:pCur});
+      await req('PATCH','/api/accounts/'+encodeURIComponent(othA.id),{priority:pOth});
+      await loadAccounts();
+    }catch(err){ setText('acct-list-err',err.message||'调整优先级失败'); }
+    return;
+  }
+  if(act==='rename'){
+    var curAl=b.getAttribute('data-al')||'';
+    var nextAl=prompt('输入新的账号别名：',curAl);
+    if(nextAl===null) return;
+    nextAl=nextAl.trim();
+    if(!nextAl){ setText('acct-list-err','别名不能为空'); return; }
+    try{
+      var rr=await req('PATCH','/api/accounts/'+encodeURIComponent(id),{alias:nextAl});
+      if(rr.error) throw new Error(rr.error);
+      await Promise.all([poll(),loadAccounts()]);
+    }catch(err){ setText('acct-list-err',err.message||'改名失败'); }
+    return;
+  }
+  if(act==='reset'){
+    try{
+      var rrs=await req('PATCH','/api/accounts/'+encodeURIComponent(id),{resetHealth:true});
+      if(rrs.error) throw new Error(rrs.error);
+      await loadAccounts();
+    }catch(err){ setText('acct-list-err',err.message||'重置失败'); }
+    return;
+  }
+  if(act==='del'){
+    var total=(ACCT.accounts||[]).length, isAct=b.getAttribute('data-actv')==='1', al=b.getAttribute('data-al')||id;
+    var warn='确定删除账号「'+al+'」？此操作会移除本地 auth_state 凭据文件。';
+    if(total<=1) warn='这是池中最后一个账号！删除后代理将停止且无可用凭据，确定继续？';
+    else if(isAct) warn='「'+al+'」是当前活跃账号，删除后将自动切换或重启代理，确定继续？';
+    if(!confirm(warn)) return;
+    try{
+      var rd=await req('DELETE','/api/accounts/'+encodeURIComponent(id));
+      if(rd.error) throw new Error(rd.error);
+      await Promise.all([poll(),loadAccounts(),loadToken()]);
+    }catch(err){ setText('acct-list-err',err.message||'删除失败'); }
+  }
+});
+
 bindPush('push','/api/push','导入 Shadowrocket','');
-bindPush('pushclash','/api/push-clash','导入 Clash Verge','会把「URnetwork」订阅加进 Clash Verge 并切换为当前配置。\n原配置不会被删除，之后可以切回去。继续？');
-bindPush('pushflclash','/api/push-flclash','导入 FlClash','会把「URnetwork」订阅加进 FlClash 并切换为当前配置。\n原配置不会被删除，之后可以切回去。继续？');
+bindPush('pushclash','/api/push-clash','导入 Clash Verge','会把「URnetwork」订阅加进 Clash Verge 并切换为当前配置（含本地 SOCKS5 节点与内置 Shadowrocket 黑名单分流、去广告规则）。\n原配置不会被删除，之后可以切回去。继续？');
+bindPush('pushflclash','/api/push-flclash','导入 FlClash','会把「URnetwork」订阅加进 FlClash 并切换为当前配置（含本地 SOCKS5 节点与内置 Shadowrocket 黑名单分流、去广告规则）。\n原配置不会被删除，之后可以切回去。继续？');
 
 var navs=document.querySelectorAll('.nav');
 for(var i=0;i<navs.length;i++){
@@ -2465,6 +3736,7 @@ for(var i=0;i<navs.length;i++){
     poll();
   });
   on('bm-node','click',function(){ showView('node'); menu.classList.remove('on'); });
+  on('bm-accounts','click',function(){ showView('accounts'); menu.classList.remove('on'); });
   document.addEventListener('click',function(e){
     if(!menu.classList.contains('on')) return;
     if(menu.contains(e.target)||ball.contains(e.target)) return;
@@ -2482,7 +3754,209 @@ for(var i=0;i<navs.length;i++){
   showView(v);
 })();
 
-poll(); loadRegions(false); logs(); loadToken();
+var UPG=null, upgPolicyLoaded=false, upgPolling=false, upgWaitRestart=false, upgSawDisconnect=false, upgOldVersion='';
+function fmtBytes(n){
+  if(!n||n<=0) return '0 B';
+  if(n<1024) return n+' B';
+  if(n<1048576) return (n/1024).toFixed(1)+' KiB';
+  return (n/1048576).toFixed(2)+' MiB';
+}
+function upgIsBusy(st){
+  return st==='checking'||st==='downloading'||st==='verifying'||st==='installing'||st==='restarting';
+}
+function paintUpgradeBadge(has){
+  var nb=$('nav-upg-badge');
+  if(nb) nb.classList.toggle('on', !!has);
+}
+function upgSetMsg(msg, kind){
+  var el=$('upg-msg'); if(!el) return;
+  el.className='err'+(msg?(kind==='ok'?' ok':(kind==='bad'?' bad':'')):'');
+  el.textContent=msg||'';
+}
+function paintUpgrade(){
+  if(!UPG) return;
+  var st=UPG.status||'idle', busy=upgIsBusy(st);
+  paintUpgradeBadge(UPG.hasUpdate||(S&&S.hasUpdate));
+  var chip=$('upg-chip');
+  if(chip){
+    if(busy){
+      var bm={checking:'检查中…',downloading:'下载中…',verifying:'校验中…',installing:'安装中…',restarting:'重启中…'};
+      chip.className='chip warn'; chip.textContent=bm[st]||st;
+    }else if(st==='failed'){
+      chip.className='chip bad'; chip.textContent='异常';
+    }else if(UPG.hasUpdate){
+      chip.className='chip warn'; chip.textContent='发现新版本';
+    }else if(UPG.lastCheckedAt){
+      chip.className='chip ok'; chip.textContent='已是最新';
+    }else{
+      chip.className='chip'; chip.textContent='未检查';
+    }
+  }
+  setText('upg-latest', UPG.latestVersion?('v'+UPG.latestVersion):'未检查');
+  setText('upg-checked-at', UPG.lastCheckedAt||'—');
+  setText('upg-asset', UPG.assetName?(UPG.assetName+(UPG.assetSize?' ('+fmtBytes(UPG.assetSize)+')':'')):'—');
+  var rlink=$('upg-release-link');
+  if(rlink && UPG.releaseUrl) rlink.href=UPG.releaseUrl;
+  var applyBtn=$('upg-apply'), checkBtn=$('upg-check');
+  if(checkBtn) checkBtn.disabled=busy||upgWaitRestart;
+  if(applyBtn){
+    applyBtn.disabled=busy||upgWaitRestart;
+    applyBtn.className='btn'+(UPG.hasUpdate?' p':'');
+    applyBtn.textContent=UPG.hasUpdate?('立即升级至 v'+UPG.latestVersion):'立即升级';
+  }
+  var pwrap=$('upg-progress-wrap'), pbar=$('upg-bar');
+  if(pwrap){
+    var showProg=(st==='downloading'||st==='verifying'||st==='installing'||st==='restarting'||st==='done');
+    pwrap.style.display=showProg?'block':'none';
+    if(showProg){
+      var pct=UPG.percent||0;
+      var stageTxt=UPG.message||'';
+      if(st==='downloading' && UPG.totalBytes>0){
+        stageTxt='正在下载 '+fmtBytes(UPG.downloadedBytes)+' / '+fmtBytes(UPG.totalBytes);
+      }
+      setText('upg-stage', stageTxt);
+      setText('upg-pct', pct+'%');
+      if(pbar) pbar.style.width=pct+'%';
+    }
+  }
+  var notesBox=$('upg-notes-box');
+  if(notesBox){
+    if(UPG.releaseNotes){
+      notesBox.style.display='block';
+      setText('upg-notes', UPG.releaseNotes);
+    }else{
+      notesBox.style.display='none';
+    }
+  }
+  if(!upgWaitRestart){
+    if(UPG.error) upgSetMsg(UPG.error,'bad');
+    else if(st==='done') upgSetMsg(UPG.message||'升级完成','ok');
+    else if(UPG.hasUpdate) upgSetMsg('发现新版本 v'+UPG.latestVersion+'，点击「立即升级」将下载校验并自动重启服务','ok');
+    else upgSetMsg(UPG.message||'','');
+  }
+  if(UPG.policy && !upgPolicyLoaded){
+    upgPolicyLoaded=true;
+    if($('upg-auto')) $('upg-auto').checked=!!UPG.policy.autoCheck;
+    if($('upg-backup')) $('upg-backup').checked=!!UPG.policy.autoBackup;
+    if($('upg-interval')) $('upg-interval').value=UPG.policy.checkIntervalHours||24;
+    if($('upg-mirror')) $('upg-mirror').value=UPG.policy.mirrorUrl||'';
+  }
+}
+async function upgPollTick(){
+  if(upgWaitRestart){
+    try{
+      var r=await fetch('/api/upgrade/status');
+      if(r.status===401){ location.href='/login'; return; }
+      if(r.ok){
+        var data=await r.json();
+        if(upgSawDisconnect || (data.currentVersion && upgOldVersion && data.currentVersion!==upgOldVersion) || data.status==='idle' || data.status==='done'){
+          UPG=data;
+          upgWaitRestart=false;
+          upgPolling=false;
+          upgSawDisconnect=false;
+          paintUpgrade();
+          upgSetMsg('新版本服务已重新上线（当前 v'+(data.currentVersion||'—')+'），请点击「刷新页面」加载最新界面。','ok');
+          if($('upg-reload')) $('upg-reload').style.display='inline-block';
+          poll();
+          return;
+        }
+      }
+    }catch(e){
+      upgSawDisconnect=true;
+    }
+    setTimeout(upgPollTick, 900);
+    return;
+  }
+  try{
+    UPG=await get('/api/upgrade/status');
+    paintUpgrade();
+    if(UPG.status==='restarting'){
+      upgWaitRestart=true;
+      setTimeout(upgPollTick, 900);
+      return;
+    }
+    if(upgIsBusy(UPG.status)){
+      setTimeout(upgPollTick, 600);
+      return;
+    }
+  }catch(e){}
+  upgPolling=false;
+}
+function ensureUpgPolling(){
+  if(upgPolling) return;
+  upgPolling=true;
+  setTimeout(upgPollTick, 600);
+}
+async function loadUpgradeStatus(){
+  try{
+    UPG=await get('/api/upgrade/status');
+    paintUpgrade();
+    if(UPG && upgIsBusy(UPG.status)){
+      if(UPG.status==='restarting'){ upgWaitRestart=true; }
+      ensureUpgPolling();
+    }
+  }catch(e){}
+}
+on('upg-check','click',async function(){
+  upgSetMsg('正在检查 GitHub 最新 Release…','');
+  var b=this; b.disabled=true;
+  try{
+    var m=$('upg-mirror')?$('upg-mirror').value.trim():'';
+    var res=await postWithStatus('/api/upgrade/check',{mirrorUrl:m});
+    if(res.data && res.data.state){ UPG=res.data.state; paintUpgrade(); }
+    if(res.status>=400 || (res.data&&res.data.error)){
+      upgSetMsg((res.data&&res.data.error)||'检查更新失败','bad');
+    }else{
+      await loadUpgradeStatus();
+    }
+  }catch(e){ upgSetMsg('检查更新失败: '+(e.message||'网络错误'),'bad'); }
+  finally{ b.disabled=false; }
+});
+on('upg-apply','click',async function(){
+  var hasUpd=!!(UPG&&UPG.hasUpdate);
+  var msg=hasUpd
+    ? ('确认立即下载并升级至 v'+UPG.latestVersion+'？\n升级过程中代理会短暂中断并在替换完成后自动重启服务。')
+    : '当前未检测到更新版本，是否仍要从 GitHub Release 重新下载并覆盖安装当前版本？';
+  if(!confirm(msg)) return;
+  upgOldVersion=(UPG&&UPG.currentVersion)||(S&&S.version)||'';
+  upgSawDisconnect=false;
+  upgWaitRestart=false;
+  if($('upg-reload')) $('upg-reload').style.display='none';
+  try{
+    var m=$('upg-mirror')?$('upg-mirror').value.trim():'';
+    var res=await postWithStatus('/api/upgrade/apply',{force:!hasUpd,mirrorUrl:m});
+    if(res.data && res.data.state){ UPG=res.data.state; paintUpgrade(); }
+    if(res.status>=400 || (res.data&&res.data.error)){
+      upgSetMsg((res.data&&res.data.error)||'启动升级失败','bad');
+      return;
+    }
+    if(res.data && res.data.upToDate){
+      upgSetMsg(res.data.message||'当前已是最新版本','ok');
+      return;
+    }
+    ensureUpgPolling();
+  }catch(e){ upgSetMsg('启动升级失败: '+(e.message||'网络错误'),'bad'); }
+});
+on('upg-reload','click',function(){ location.reload(); });
+on('upg-save-pol','click',async function(){
+  var b=this; b.disabled=true; setText('upg-pol-msg','保存中…');
+  try{
+    var body={
+      autoCheck:!!($('upg-auto')&&$('upg-auto').checked),
+      autoBackup:!!($('upg-backup')&&$('upg-backup').checked),
+      checkIntervalHours:Number($('upg-interval')&&$('upg-interval').value)||24,
+      mirrorUrl:$('upg-mirror')?$('upg-mirror').value.trim():''
+    };
+    var r=await req('PUT','/api/upgrade/policy',body);
+    if(r.error) throw new Error(r.error);
+    if(UPG) UPG.policy=r.policy;
+    setText('upg-pol-msg','策略已保存');
+    setTimeout(function(){setText('upg-pol-msg','')},2200);
+  }catch(e){ setText('upg-pol-msg','保存失败: '+(e.message||'')); }
+  finally{ b.disabled=false; }
+});
+
+poll(); loadRegions(false); logs(); loadToken(); loadAccounts(); loadUpgradeStatus();
 setInterval(poll,2000);
 setInterval(logs,2500);
 </script>

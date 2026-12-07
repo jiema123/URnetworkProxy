@@ -162,8 +162,8 @@ func writeByJwt(path, jwt string) error {
 
 // ---------- 命令行 ----------
 
-func tokenStatus() (*jwtInfo, string, error) {
-	tok, err := readByJwt(authState)
+func tokenStatusForPath(path string) (*jwtInfo, string, error) {
+	tok, err := readByJwt(path)
 	if err != nil {
 		return nil, "", err
 	}
@@ -171,16 +171,130 @@ func tokenStatus() (*jwtInfo, string, error) {
 	return info, tok, err
 }
 
+func tokenStatus() (*jwtInfo, string, error) {
+	return tokenStatusForPath(NewServer().activeAccountAuthPath())
+}
+
+func parseTokenAccountFlag(args []string) (accountSel string, rest []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case (a == "--account" || a == "-a") && i+1 < len(args):
+			accountSel = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--account="):
+			accountSel = strings.TrimPrefix(a, "--account=")
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return accountSel, rest
+}
+
+func resolveTokenTarget(accountSel string) (acctID, authPath string, err error) {
+	_ = ensureAccountsMigrated()
+	c := loadConf()
+	if accountSel != "" {
+		idx := findAccountIndex(c.Accounts, accountSel)
+		if idx < 0 {
+			return "", "", fmt.Errorf("找不到账号: %s", accountSel)
+		}
+		return c.Accounts[idx].ID, c.Accounts[idx].AuthStatePath, nil
+	}
+	if idx := findAccountIndex(c.Accounts, c.ActiveAccountID); idx >= 0 {
+		return c.Accounts[idx].ID, c.Accounts[idx].AuthStatePath, nil
+	}
+	if len(c.Accounts) > 0 {
+		return c.Accounts[0].ID, c.Accounts[0].AuthStatePath, nil
+	}
+	return "", authState, nil
+}
+
+func syncCLIAccountWrite(acctID, source, jwt, userAuth string) {
+	info, err := decodeJwt(jwt)
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	_ = updateConf(func(c *savedConf) error {
+		migrateAccountsLocked(c)
+		idx := -1
+		if acctID != "" {
+			idx = findAccountIndex(c.Accounts, acctID)
+		}
+		if idx < 0 && info.NetworkID != "" {
+			for i, a := range c.Accounts {
+				if a.NetworkID != "" && a.NetworkID == info.NetworkID {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 {
+			id := deriveAccountID(info, jwt, c.Accounts)
+			aliasSeed := info.NetworkName
+			if aliasSeed == "" {
+				aliasSeed = userAuth
+			}
+			dst := accountAuthPath(id)
+			_ = writeByJwt(dst, jwt)
+			acct := Account{
+				ID:            id,
+				Alias:         uniqueAlias(c.Accounts, aliasSeed, ""),
+				NetworkID:     info.NetworkID,
+				NetworkName:   info.NetworkName,
+				UserID:        info.UserID,
+				ClientID:      info.ClientID,
+				Source:        source,
+				AuthStatePath: dst,
+				Enabled:       true,
+				Priority:      len(c.Accounts) + 1,
+				Status:        tokenHealthStatus(info, ""),
+				CreatedAt:     now,
+				UpdatedAt:     now,
+			}
+			c.Accounts = append(c.Accounts, acct)
+			if c.ActiveAccountID == "" {
+				c.ActiveAccountID = acct.ID
+			}
+			return nil
+		}
+		acct := c.Accounts[idx]
+		acct.NetworkID = info.NetworkID
+		acct.NetworkName = info.NetworkName
+		acct.UserID = info.UserID
+		acct.ClientID = info.ClientID
+		if source != "" {
+			acct.Source = source
+		}
+		acct.Status = tokenHealthStatus(info, "")
+		acct.CooldownUntil = time.Time{}
+		acct.ConsecutiveFailures = 0
+		acct.LastErrorCode = ""
+		acct.LastError = ""
+		acct.UpdatedAt = now
+		c.Accounts[idx] = acct
+		return nil
+	})
+}
+
 func doToken(args []string) {
+	accountSel, args := parseTokenAccountFlag(args)
+	targetID, targetPath, targetErr := resolveTokenTarget(accountSel)
+	if targetErr != nil {
+		fmt.Fprintln(os.Stderr, targetErr)
+		os.Exit(1)
+	}
+
 	sub := ""
 	if len(args) > 0 {
 		sub = args[0]
 	}
 	switch sub {
 	case "", "status":
-		info, tok, err := tokenStatus()
+		info, tok, err := tokenStatusForPath(targetPath)
 		if err != nil {
-			fmt.Println("凭据文件:", authState)
+			fmt.Println("凭据文件:", targetPath)
 			fmt.Println("状态: 读不到 ——", err)
 			fmt.Println()
 			fmt.Println("导入方法:")
@@ -189,7 +303,10 @@ func doToken(args []string) {
 			fmt.Println("  或者在面板「凭据」输入框里直接粘贴")
 			os.Exit(1)
 		}
-		fmt.Println("凭据文件:", authState)
+		fmt.Println("凭据文件:", targetPath)
+		if targetID != "" {
+			fmt.Println("账号 ID:", targetID)
+		}
 		fmt.Println("网络:", info.NetworkName, "("+info.NetworkID+")")
 		fmt.Println("签发:", info.IssuedAt.Format("2006-01-02 15:04"))
 		fmt.Println("过期:", info.ExpiresAt.Format("2006-01-02 15:04"))
@@ -201,7 +318,7 @@ func doToken(args []string) {
 		fmt.Println("指纹:", fingerprint(tok))
 
 	case "show":
-		_, tok, err := tokenStatus()
+		_, tok, err := tokenStatusForPath(targetPath)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "读不到凭据:", err)
 			os.Exit(1)
@@ -215,7 +332,7 @@ func doToken(args []string) {
 			src = args[1]
 		}
 		if src == "" {
-			fmt.Fprintln(os.Stderr, "用法: urnetd token import <文件路径|->   （- 表示从标准输入读）")
+			fmt.Fprintln(os.Stderr, "用法: urnetd token [--account <id|别名>] import <文件路径|->   （- 表示从标准输入读）")
 			os.Exit(1)
 		}
 		var raw []byte
@@ -239,11 +356,12 @@ func doToken(args []string) {
 			fmt.Fprintln(os.Stderr, "JWT 校验失败:", err)
 			os.Exit(1)
 		}
-		if err := writeByJwt(authState, jwt); err != nil {
+		if err := writeByJwt(targetPath, jwt); err != nil {
 			fmt.Fprintln(os.Stderr, "写入失败:", err)
 			os.Exit(1)
 		}
-		fmt.Println("已写入:", authState)
+		syncCLIAccountWrite(targetID, "import", jwt, "")
+		fmt.Println("已写入:", targetPath)
 		fmt.Println("过期:", info.ExpiresAt.Format("2006-01-02 15:04"), fmt.Sprintf("（剩 %d 天）", info.DaysLeft))
 		if info.Expired {
 			fmt.Println("注意: 这个 token 已经过期了")
@@ -273,11 +391,12 @@ func doToken(args []string) {
 			fmt.Fprintln(os.Stderr, "拿到的 token 有问题:", err)
 			os.Exit(1)
 		}
-		if err := writeByJwt(authState, jwt); err != nil {
+		if err := writeByJwt(targetPath, jwt); err != nil {
 			fmt.Fprintln(os.Stderr, "写入失败:", err)
 			os.Exit(1)
 		}
-		fmt.Println("授权码登录成功，凭据已写入:", authState)
+		syncCLIAccountWrite(targetID, "auth_code", jwt, "")
+		fmt.Println("授权码登录成功，凭据已写入:", targetPath)
 		fmt.Println("网络:", info.NetworkName)
 		fmt.Println("过期:", info.ExpiresAt.Format("2006-01-02 15:04"), fmt.Sprintf("（剩 %d 天）", info.DaysLeft))
 
@@ -319,22 +438,23 @@ func doToken(args []string) {
 			fmt.Fprintln(os.Stderr, "拿到的 token 有问题:", err)
 			os.Exit(1)
 		}
-		if err := writeByJwt(authState, jwt); err != nil {
+		if err := writeByJwt(targetPath, jwt); err != nil {
 			fmt.Fprintln(os.Stderr, "写入失败:", err)
 			os.Exit(1)
 		}
-		fmt.Println("登录成功，凭据已写入:", authState)
+		syncCLIAccountWrite(targetID, "password", jwt, ua)
+		fmt.Println("登录成功，凭据已写入:", targetPath)
 		fmt.Println("网络:", network)
 		fmt.Println("过期:", info.ExpiresAt.Format("2006-01-02 15:04"), fmt.Sprintf("（剩 %d 天）", info.DaysLeft))
 
 	default:
 		fmt.Fprintln(os.Stderr, "未知子命令:", sub)
 		fmt.Fprintln(os.Stderr, "可用:")
-		fmt.Fprintln(os.Stderr, "  urnetd token                      查看有效期")
-		fmt.Fprintln(os.Stderr, "  urnetd token show                 打印完整 JWT")
-		fmt.Fprintln(os.Stderr, "  urnetd token import <文件|->      从 .auth_state 或 JWT 文本导入")
-		fmt.Fprintln(os.Stderr, "  urnetd token code <授权码|->     用 App 的一次性授权码换 token（推荐）")
-		fmt.Fprintln(os.Stderr, "  urnetd token login <账号> <密码|-> 用账号密码向官方接口换 token")
+		fmt.Fprintln(os.Stderr, "  urnetd token [--account <id|别名>]                      查看有效期")
+		fmt.Fprintln(os.Stderr, "  urnetd token [--account <id|别名>] show                 打印完整 JWT")
+		fmt.Fprintln(os.Stderr, "  urnetd token [--account <id|别名>] import <文件|->      从 .auth_state 或 JWT 文本导入")
+		fmt.Fprintln(os.Stderr, "  urnetd token [--account <id|别名>] code <授权码|->     用 App 的一次性授权码换 token（推荐）")
+		fmt.Fprintln(os.Stderr, "  urnetd token [--account <id|别名>] login <账号> <密码|-> 用账号密码向官方接口换 token")
 		os.Exit(1)
 	}
 }
@@ -364,7 +484,7 @@ func loginWithAuthCode(code string) (string, error) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		return "", err
+		return "", classifyNetworkError(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -372,17 +492,75 @@ func loginWithAuthCode(code string) (string, error) {
 	var out struct {
 		ByJwt string `json:"by_jwt"`
 		Error *struct {
-			Message string `json:"message"`
+			Message             string `json:"message"`
+			ClientLimitExceeded bool   `json:"client_limit_exceeded"`
+			UpgradeRequired     bool   `json:"upgrade_required"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", classifyHTTPAPIError(resp.StatusCode, "", false, false)
+		}
 		return "", fmt.Errorf("接口返回无法解析（HTTP %d）", resp.StatusCode)
 	}
 	if out.Error != nil && out.Error.Message != "" {
-		return "", errors.New(out.Error.Message)
+		return "", classifyHTTPAPIError(resp.StatusCode, out.Error.Message, out.Error.ClientLimitExceeded, out.Error.UpgradeRequired)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", classifyHTTPAPIError(resp.StatusCode, "", false, false)
 	}
 	if out.ByJwt == "" {
 		return "", fmt.Errorf("接口没返回 token（HTTP %d）", resp.StatusCode)
+	}
+	return out.ByJwt, nil
+}
+
+// refreshJwt renews the credential through URnetwork's documented refresh
+// endpoints. Network JWTs and client JWTs use different endpoints.
+func refreshJwt(tok string, info *jwtInfo) (string, error) {
+	if strings.TrimSpace(tok) == "" || info == nil {
+		return "", &apiError{Kind: errKindAuthInvalid, Message: "缺少可续期的 JWT"}
+	}
+	method, path := http.MethodPost, "/auth/network-refresh"
+	if info.ClientID != "" {
+		method, path = http.MethodGet, "/auth/refresh"
+	}
+	req, err := http.NewRequest(method, apiBaseURL()+path, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		return "", classifyNetworkError(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var out struct {
+		ByJwt string `json:"by_jwt"`
+		Error *struct {
+			Message             string `json:"message"`
+			ClientLimitExceeded bool   `json:"client_limit_exceeded"`
+			UpgradeRequired     bool   `json:"upgrade_required"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", classifyHTTPAPIError(resp.StatusCode, "", false, false)
+		}
+		return "", fmt.Errorf("续期接口返回无法解析（HTTP %d）", resp.StatusCode)
+	}
+	if out.Error != nil && out.Error.Message != "" {
+		return "", classifyHTTPAPIError(resp.StatusCode, out.Error.Message, out.Error.ClientLimitExceeded, out.Error.UpgradeRequired)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", classifyHTTPAPIError(resp.StatusCode, "", false, false)
+	}
+	if out.ByJwt == "" {
+		return "", fmt.Errorf("续期接口没有返回 JWT（HTTP %d）", resp.StatusCode)
+	}
+	if _, err := decodeJwt(out.ByJwt); err != nil {
+		return "", &apiError{Kind: errKindAuthInvalid, Message: fmt.Sprintf("续期接口返回无效 JWT: %v", err), Err: err}
 	}
 	return out.ByJwt, nil
 }
@@ -412,7 +590,7 @@ func loginWithPassword(userAuth, password string) (jwt string, network string, e
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		return "", "", err
+		return "", "", classifyNetworkError(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -426,14 +604,22 @@ func loginWithPassword(userAuth, password string) (jwt string, network string, e
 			Name  string `json:"name"`
 		} `json:"network"`
 		Error *struct {
-			Message string `json:"message"`
+			Message             string `json:"message"`
+			ClientLimitExceeded bool   `json:"client_limit_exceeded"`
+			UpgradeRequired     bool   `json:"upgrade_required"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", "", classifyHTTPAPIError(resp.StatusCode, "", false, false)
+		}
 		return "", "", fmt.Errorf("接口返回无法解析（HTTP %d）", resp.StatusCode)
 	}
 	if out.Error != nil && out.Error.Message != "" {
-		return "", "", errors.New(out.Error.Message)
+		return "", "", classifyHTTPAPIError(resp.StatusCode, out.Error.Message, out.Error.ClientLimitExceeded, out.Error.UpgradeRequired)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", classifyHTTPAPIError(resp.StatusCode, "", false, false)
 	}
 	if out.VerificationRequired != nil {
 		return "", "", errors.New("该账号需要验证码验证，请改用 token 方式导入")

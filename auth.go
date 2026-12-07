@@ -9,12 +9,16 @@ package main
 //   - 没设密码时只在回环监听的情况下放行；监听 0.0.0.0 又没密码则一律拒绝
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -63,12 +67,110 @@ func checkPassword(pw string, c savedConf) bool {
 	return subtle.ConstantTimeCompare([]byte(hashPassword(pw, c.Salt)), []byte(c.PassHash)) == 1
 }
 
-// setPassword 生成新盐并写盘，同时让旧会话全部失效
+// setPassword 生成新盐并写盘，同时让旧会话全部失效，并重加密已保存的账号密码
 func setPassword(pw string) error {
-	c := loadConf()
-	c.Salt = newSalt()
-	c.PassHash = hashPassword(pw, c.Salt)
-	return saveConf(c)
+	return updateConf(func(c *savedConf) error {
+		oldConf := *c
+		c.Salt = newSalt()
+		c.PassHash = hashPassword(pw, c.Salt)
+		reencryptStoredPasswords(oldConf, c)
+		return nil
+	})
+}
+
+const encPassPrefix = "enc:v1:"
+
+func credKey(c savedConf) []byte {
+	if c.Salt == "" || c.PassHash == "" {
+		return nil
+	}
+	k := sha256.Sum256([]byte("urnetd-account-cred-v1|" + c.Salt + "|" + c.PassHash))
+	return k[:]
+}
+
+func encryptAccountPassword(pw string, c savedConf) (string, error) {
+	if pw == "" {
+		return "", nil
+	}
+	key := credKey(c)
+	if len(key) == 0 {
+		return pw, nil
+	}
+	if strings.HasPrefix(pw, encPassPrefix) {
+		// 先解开再以当前密钥重加密，避免双重封装
+		plain, err := decryptAccountPassword(pw, c)
+		if err != nil {
+			return "", err
+		}
+		pw = plain
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(pw), nil)
+	return encPassPrefix + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+func decryptAccountPassword(stored string, c savedConf) (string, error) {
+	if stored == "" || !strings.HasPrefix(stored, encPassPrefix) {
+		return stored, nil
+	}
+	key := credKey(c)
+	if len(key) == 0 {
+		return "", errors.New("缺少面板密码哈希，无法解密账号密码")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, encPassPrefix))
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return "", errors.New("加密凭据长度无效")
+	}
+	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ct, nil)
+	if err != nil {
+		return "", errors.New("解密账号密码失败")
+	}
+	return string(plain), nil
+}
+
+func reencryptStoredPasswords(oldConf savedConf, newConf *savedConf) {
+	if newConf.Password != "" {
+		if plain, err := decryptAccountPassword(newConf.Password, oldConf); err == nil {
+			if enc, err := encryptAccountPassword(plain, *newConf); err == nil {
+				newConf.Password = enc
+			}
+		}
+	}
+	for i := range newConf.Accounts {
+		if newConf.Accounts[i].Password == "" {
+			continue
+		}
+		plain, err := decryptAccountPassword(newConf.Accounts[i].Password, oldConf)
+		if err != nil {
+			continue
+		}
+		if enc, err := encryptAccountPassword(plain, *newConf); err == nil {
+			newConf.Accounts[i].Password = enc
+		}
+	}
 }
 
 // ---------- 无状态会话 ----------
@@ -244,21 +346,27 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 // 其余情况不生成随机密码——因为 .app 由 LaunchServices 启动，stdout 看不到，
 // 随机密码等于把人锁在门外。改成首次访问时由用户自己在 /setup 里设。
 func ensurePassword() bool {
-	c := loadConf()
-	if c.PassHash != "" {
-		return false
-	}
 	pw := os.Getenv("URNETD_PASSWORD")
 	if pw == "" {
 		return false
 	}
-	c.Salt = newSalt()
-	c.PassHash = hashPassword(pw, c.Salt)
-	if err := saveConf(c); err != nil {
+	changed := false
+	err := updateConf(func(c *savedConf) error {
+		if c.PassHash != "" {
+			return nil
+		}
+		oldConf := *c
+		c.Salt = newSalt()
+		c.PassHash = hashPassword(pw, c.Salt)
+		reencryptStoredPasswords(oldConf, c)
+		changed = true
+		return nil
+	})
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "写入密码失败:", err)
 		return false
 	}
-	return true
+	return changed
 }
 
 func randomPassword(n int) string {

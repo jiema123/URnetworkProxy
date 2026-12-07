@@ -52,6 +52,7 @@ URnetwork 是 P2P 网络：出口是你家宽带上的**真人设备**，地址�
 - **面板密码**：加盐 SHA-256 ×10 万轮存储，会话用 HMAC 签名，改密码即让旧会话失效
 - **开机自启**：macOS 用 LaunchAgent，Linux 用 systemd user unit，一个命令装/卸
 - **真·单文件**：Go 标准库 + 一个纯 Go 二维码库，前端内嵌，无打包步骤；macOS 出通用二进制（Intel + Apple Silicon）
+- **GitHub Releases 在线升级**：支持 macOS / Linux / Windows 三平台在「设置」页或命令行检查更新、校验 SHA-256、保留 `.bak` 备份、平滑替换重启（不覆盖用户配置），并可配置后台自动检查周期与 GitHub 下载镜像前缀。
 
 ## 快速开始
 
@@ -137,7 +138,7 @@ CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -o urnetd .
 
 ## 第一次用：拿授权码
 
-面板要的是 URnetwork 的凭据（JWT），它不是密码，只能由官方登录签发。
+面板要的是 URnetwork 的凭据（JWT），它不是密码，只能由官方登录签发。JWT 本身不是永久凭据；官方 API 提供 network JWT 与 client JWT 各自的刷新接口。
 最省事的做法是拿一次性授权码换：
 
 ![授权码位置](help/authcode.png)
@@ -158,8 +159,9 @@ urnetd token                 # 看还剩几天
 
 ## macOS 上「代理起不来」的排查
 
-面板能打开、但节点一直是「未运行」或启动超时，九成是**系统不让读 URnetwork App 的凭据文件**。
-跨 App 容器的读操作会被 macOS 拦住，`open()` 直接卡住 —— 所以进程不报错，只是一直没动静。
+面板能打开、但节点一直是「未运行」或启动超时，可能是跨 App 凭据文件访问受限，也可能是代理启动前访问 URnetwork API 失败。日志如果出现 `using existing jwt`，说明 socksproxy 已读到 JWT；随后 `get locations failed` / `err=EOF` 应优先排查到 API 的网络连接，不要只按文件权限处理。新版会在 25 秒内捕获子进程提前退出，并在 EOF 场景明确提示 API 网络问题。
+
+跨 App 容器的读取仍可能被 macOS 拦住，代码会尝试用限时复制把凭据放到本地配置目录：
 
 判断方法：设置页「凭据文件」那一栏显示的路径如果是
 `~/Library/Containers/network.ur/.../.auth_state`，且代理起不来，那就是这个原因。
@@ -176,6 +178,41 @@ urnetd token                 # 看还剩几天
 
 只要 `~/Library/Application Support/urnetd/auth_state` 存在，App 就优先用它，
 以后哪怕 URnetwork App 重装、容器权限变来变去都不受影响。
+
+## 托管 HTTPS 住宅出口筛选
+
+「住宅出口」页按国家调用 `/network/provider-locations` 和 `/network/find-providers2`，以平台 `quality` 桶返回候选，然后用户可以创建一条绑定指定 provider `client_id` 的托管 HTTPS 代理。
+
+- 当前免费层每天 30 GiB、最多 1 条活跃托管代理、每分钟最多新建 5 条；HTTPS 可用。SOCKS5、WireGuard 和平台强制住宅 `exit_class=residential` 是 UR Pro 功能。以 [官方价格页](https://ur.io/products) 和 [Hosted proxies 文档](https://ur.io/docs/hosted-proxies) 为准。
+- 闲置约 30 天的托管代理可能被自动回收；需要长期保留时应定期使用，并在账号面板确认状态。
+- 创建前服务会读取账号现有代理；已有任意代理时会停止，保护已存在的远程线路。测试代理只在本机配置文件中保存创建记录和 HTTPS 凭据；配置权限为 `0600`。清理按钮只会调用 `/network/remove-client` 删除本工具记录的 `client_id`。
+- 每轮检测 3 次出口 IP、HTTPS 网页访问和每次约 1 MiB 小文件下载；间隔至少 10 分钟后再做 3 次。成功仅表示这 6 次观察中出口、国家和请求可用性满足本地规则。
+- Ping0 和 Scamalytics 页面需人工查看并填写结果；查询失败或空结果不算通过。保留门槛默认要求 Ping0/Scamalytics 分数均不高于 10、Ping0 共享人数估算不高于 10、住宅标记为真且 proxy/VPN/Tor/hosting/blacklist 均未标记。
+- 通过后 Shadowrocket 使用接口返回的完整 `https_proxy_url` 手动新增 HTTPS Proxy；Clash 导出使用实际 URL 的主机名和端口，类型为 TLS HTTP 代理。导入不自动切换现有连接。
+- 托管 HTTPS URL 本身带有代理授权凭据，属于秘密。不要分享、截图或写入公开配置仓库。绑定 provider 不等于静态独享 IP；家宽离线或地址变化、风控数据库差异都会改变结果。
+
+注意：旧教程所说的「免费 5 个活跃代理」已过时。官方当前限制是免费 1 个活跃代理、每分钟最多新建 5 个。`find-providers2` 的 residential 过滤同样需要 Pro；免费候选经外部 IP 检查后也只能报告当时检测结果，不能保证其他网站接受。
+
+### 住宅出口半自动筛选（Auto Hunt）
+
+在「住宅出口」页提供受控的后台半自动筛选编排器，自动串联「抽样 → 创建代理 → 初测 3 次 → 不达标自动释放 → 等待 10 分钟复测 3 次」，并在全部通过后停在 **`awaiting_review`（待人工终审）**，绝不自动绕过人工 Ping0 / Scamalytics 核验与保留门槛：
+
+- **可配置参数**：目标两位国家代码 `country`、最大尝试候选数 `maxCandidates`（默认 20，上限 50）、可选单次延迟上限 `maxLatencyMs`（ms，`0` 表示不限）、最小下载字节数 `minDownloadBytes`（默认 1 MiB）以及多账号空闲轮询开关 `multiAccount`。
+- **保护现有线路**：创建前检查远程 `/network/proxies`；单账号模式若账号已有托管代理则直接中止并保留原线路；开启 `multiAccount` 后仅使用池中「已启用、健康且空闲（`activeCount == 0`）」账号的 token 与 `HostedByAccount[acctID]` 状态，遇到已有代理或 1 分钟 5 次创建限频时自动跳过/切换其他空闲账号，**绝不切换全局 SOCKS5 主账号**。
+- **自动淘汰与限频冷却**：初测或 10 分钟复测中任一次出现错误、IP 漂移、国家代码不一致、下载不完整或超过延迟上限，自动调用 `/network/remove-client` 释放临时代理并将 `client_id` 累积加入 `exclude_client_ids`；所有可用账号均命中 1 分钟限频时进入 `rate_limited_wait` 倒计时等待；手动停止筛选时若仍处于未终审的试测阶段，自动清理本轮创建的临时代理（已进入 `awaiting_review` 的候选则保留供人工决定删留）。
+- **人工终审闭环**：进入 `awaiting_review` 后面板高亮展示候选 IP、地区、ASN/ISP、6 次测速摘要、所属账号与 Ping0 / Scamalytics 核查链接，支持针对命中账号直接提交人工打分、`通过并保留`（`/api/hosted/keep`）或 `淘汰并删除`（`/api/hosted/remove`）。
+
+## 多账号管理与手动/自动切换
+
+一个本地 SOCKS5 入口（默认 `9999`）背后只跑一个 `socksproxy` 子进程，多账号池通过**热切换当前活跃账号**让下游 Shadowrocket / Clash 订阅无感复用同一本地入口。
+
+- **独立凭据落盘与静态加密**：配置目录为 `0700`，每个账号在 `<配置目录>/accounts/<id>.auth_state` 单独存放 `0600` 凭据文件（从旧版单账号配置首次启动会自动无损迁移）。若设置了面板管理密码，保存的备用账号密码会以面板密码派生密钥做 AES-GCM 静态加密；未设面板密码时以 `0600` 文件权限保护。所有 `/api/accounts*` 响应均严格脱敏，不返回完整 JWT、明文密码或托管代理 URL。
+- **手动切换与失败回滚**：可在面板顶部快速切换器、「账号」页或 CLI `urnetd account use <id|别名>` 切换活跃账号。切换过程中 `socksproxy` 若启动失败会自动回滚到原活跃账号，同时刷新地区列表缓存与退出探测。
+- **保守自动切换策略**（默认开启，可切换 `priority` 优先级或 `round_robin` 轮询）：
+  - **仅在主 SOCKS5 链路故障时触发**：认证失效（HTTP 401/403 且续期失败）、账号封禁/配额耗尽、或确认本机直连 URnetwork API 正常后的连续进程崩溃 / 连续 3 次出口探测失败。
+  - **防误切与防雪崩**：带 60 秒最小切换防抖与指数退避冷却（5m → 15m → 60m）；检测到本机断网（如 `err=EOF` / 直连 API 不可达）时不会轮流打坏账号池；10 分钟内切换过频或全池账号耗尽时触发熔断停止代理。
+  - **住宅出口隔离**：托管 HTTPS 代理状态与每分钟创建限频按账号隔离存储；「住宅出口」限流只会提示可手动切号，不会自动切换全局 SOCKS5 账号。
+  - **全池后台巡检**：后台每 6 小时遍历所有启用账号，在剩余有效期 ≤ 5 天时优先调用官方刷新接口续期。
 
 ## 出口选择
 
@@ -204,7 +241,14 @@ urnetd token                 # 看还剩几天
 
 ## 面板长什么样
 
-左侧栏切换四个视图：仪表盘 / 地区 / 节点 / 设置，右下角还有个可拖拽的 Volt 悬浮球。
+左侧栏切换视图：仪表盘 / 地区 / 节点 / 住宅出口 / 账号 / 设置，顶栏提供当前活跃账号状态徽标与快速切换下拉，右下角还有个可拖拽的 Volt 悬浮球（含账号快捷跳转）。
+
+### 账号管理
+
+在「账号」页可完成：
+- **添加账号**：支持一次性授权码、账号密码（可选加密保存备用凭据）、粘贴 JWT / `.auth_state` 三种方式，并可设置别名、优先级与是否加入自动池。
+- **账号池管理**：查看每个账号的健康状态（健康 / 快过期 / 已过期 / 限流冷却 / 已封禁）、JWT 剩余天数、冷却倒计时与最近错误；支持一键设为活跃、单账号/全池在线校验续期、启停自动池、上移/下移优先级、改别名、重置健康与删除。
+- **自动切换策略**：开启/关闭故障自动切换，配置 `priority` / `round_robin` 选号策略、防抖秒数、探测失败阈值与 10 分钟熔断上限。
 
 ### 仪表盘
 
@@ -236,16 +280,22 @@ urnetd token                 # 看还剩几天
 ### 用 Clash / mihomo（含 Clash Verge、FlClash）
 
 - **Clash Verge / FlClash**：面板点「导入 Clash Verge」或「导入 FlClash」，会通过
-  `clash://install-config` / `flclash://install-config` 深链把一个订阅加进去并切换为当前配置。
+  `clash://install-config` / `flclash://install-config` 深链把对应客户端订阅（自动附带 `client=clash` / `client=flclash`）加进去并切换为当前配置。
   原来那份配置不会被删，之后可以在客户端里切回去。弹窗里点确认即可。
-- **其他客户端**（mihomo / sing-box / openclash 等）：把订阅地址填进去就行。地址在点导入按钮失败时会显示，
-  也可以自己拼：`http://127.0.0.1:8877/sub/<token>.yaml?host=<对外地址>`。
+- **其他客户端**（mihomo / sing-box / openclash 等）：把订阅地址填进去就行。地址在点导入按钮后会显示，
+  也可以自己拼：`http://127.0.0.1:8877/sub/<token>.yaml?host=<对外地址>&client=clash`（或 `client=flclash`；不传 `client` 则使用通用 Mihomo 头部注释）。
   token 由面板密码派生（改密码即失效），所以订阅地址不需要也不带登录态。
-- 订阅里只有一个 `socks5` 节点 + 一个 `select` 组，**不含规则**：分流仍然在客户端里配。
+- 生成的配置对齐 Mihomo 基础模板：包含 `mixed-port: 7897`、`dns`（`fake-ip`、`respect-rules: true`、`default-nameserver`、`nameserver`、`proxy-server-nameserver`）、真实本地 `socks5` 节点（`URnetwork-<地区>`）、`Proxy` 选择组（优先选该节点，含 `DIRECT` / `REJECT`），以及内置 gzip 压缩的 Shadowrocket 黑名单分流（`,Proxy`）、去广告拦截（`,REJECT`）、`apple-news` `rule-providers` 与末尾 `MATCH,DIRECT`（共约 7.6 万条规则）。
 - 订阅名来自响应头里的文件名，会是 `URnetwork-<地区>.yaml`。
 
-> 生成的配置故意不写 `mixed-port` 之类端口字段，避免和客户端自己的端口设置打架。
-> 已用 `verge-mihomo -t` 校验过可以正常加载。
+## 在线升级与策略
+
+可在控制台「设置 → 在线升级与策略」或通过命令行 `urnetd upgrade` 从 GitHub Releases（默认仓库 `jiema123/URnetworkProxy`）检查并应用更新：
+
+- **后台自动检查（仅提示）**：默认开启，启动约 15 秒后及每隔 24 小时（可配 `1..168` 小时）只读检查最新 Release；发现新版本时在左侧栏「设置」旁与设置页展示提示徽标，**绝不自动静默重启打断代理**。
+- **完整性校验与安全解包**：优先核对 GitHub Release Asset 自带的 `sha256:...` 摘要与文件大小；解压 `.tar.gz` / `.zip` 严格拦截路径穿越与符号链接逃逸；macOS `.dmg` 通过只读无界面挂载并在结束时自动卸载；Linux 自动跳过 `socksproxy.placeholder` 占位文件；所有平台均**绝不覆盖** `urnetd.json`、`auth_state`、`accounts/` 等用户配置目录。
+- **平滑替换与重启**：替换前先停止 `socksproxy` 子进程并按策略保留 `.bak` 备份；macOS `.app` 形态替换整个 `URnetwork Console.app`（独立二进制形态替换 `urnetd` 与同目录 `socksproxy`），Linux 替换二进制并支持 `systemctl --user restart urnetd.service`，Windows 先将运行中的 `.exe` 改名为 `.old` 再写入新文件并在退出释放端口后拉起新进程并清理 `.old`。
+- **可选下载镜像前缀**：支持在升级策略中配置 `http://` 或 `https://` GitHub 加速前缀（拒绝 `file://` 等非 HTTP 协议），留空则直连 GitHub。
 
 ## 命令行
 
@@ -254,11 +304,19 @@ urnetd                          前台运行（默认 127.0.0.1:8877）
 urnetd app-start                同上，供 launchd / systemd 调用
 urnetd install | uninstall      装/卸开机自启
 urnetd set-password [密码]      设/改面板密码，不带参数则随机生成
-urnetd token [status]           看凭据有效期、网络名、指纹
-urnetd token show               打印完整 JWT
-urnetd token import <文件|->     导入 JWT 或 .auth_state
-urnetd token code <授权码|->     用一次性授权码换凭据
-urnetd token login <账号> <密码|->  用账号密码换凭据
+urnetd token [--account <id|别名>] [status]           看凭据有效期、网络名、指纹
+urnetd token [--account <id|别名>] show               打印完整 JWT
+urnetd token [--account <id|别名>] import <文件|->     导入 JWT 或 .auth_state
+urnetd token [--account <id|别名>] code <授权码|->     用一次性授权码换凭据
+urnetd token [--account <id|别名>] login <账号> <密码|->  用账号密码换凭据
+urnetd account list                                   列出账号池与健康/冷却状态
+urnetd account add token <文件|-> [--alias 别名] [--priority 1] [--activate]
+urnetd account add code <授权码|-> [--alias 别名] [--priority 1] [--activate]
+urnetd account add login <账号> <密码|-> [--alias 别名] [--remember] [--activate]
+urnetd account use <id|别名>                          切换活跃账号（后台服务 30 秒内热生效）
+urnetd account remove <id|别名>                       删除账号及其本地凭据文件
+urnetd account check [id|别名]                        校验指定或全部账号在线状态与续期
+urnetd upgrade [check] [--force] [--mirror <前缀>]    检查或从 GitHub Releases 在线升级
 ```
 
 ## HTTP API
@@ -274,14 +332,26 @@ urnetd token login <账号> <密码|->  用账号密码换凭据
 | GET | `/api/node?host=` | 节点 URI |
 | GET | `/api/qr?host=` | 节点二维码 PNG |
 | POST | `/api/push?host=` | 把节点推给本机客户端（macOS，Shadowrocket） |
-| POST | `/api/push-clash?host=` | 把订阅推给 Clash Verge（macOS，走 `clash://` 深链） |
-| POST | `/api/push-flclash?host=` | 把订阅推给 FlClash（macOS，走 `flclash://` 深链） |
-| GET | `/sub/<token>.yaml?host=` | Clash 订阅（令牌鉴权，不需要登录态） |
+| POST | `/api/push-clash?host=` | 把订阅推给 Clash Verge（走 `clash://` 深链，订阅 URL 带 `client=clash`） |
+| POST | `/api/push-flclash?host=` | 把订阅推给 FlClash（走 `flclash://` 深链，订阅 URL 带 `client=flclash`） |
+| GET | `/sub/<token>.yaml?host=&client=` | Mihomo / Clash 订阅（令牌鉴权，不需要登录态；`client` 支持 `clash` / `flclash`） |
 | GET | `/api/logs?tail=` | 最近日志 |
 | GET/POST | `/api/host` | 读写对外地址（`auto` = 自动查公网 IP） |
-| GET/POST | `/api/token` | 看/写 JWT |
-| POST | `/api/auth-code` | `{"code":"..."}` 授权码登录 |
-| POST | `/api/login-cred` | `{"userAuth","password","remember"}` 账号登录 |
+| GET/POST | `/api/token` | 看/写当前活跃账号 JWT |
+| POST | `/api/auth-code` | `{"code":"..."}` 授权码登录（同步当前活跃账号） |
+| POST | `/api/login-cred` | `{"userAuth","password","remember"}` 账号登录（同步当前活跃账号） |
+| GET/POST | `/api/accounts` | 获取账号池与策略 / 添加账号（`mode`: `auth_code`/`password`/`token`） |
+| PATCH/DELETE | `/api/accounts/{id}` | 修改账号别名、优先级、启用状态、重置健康 / 删除账号 |
+| POST | `/api/accounts/switch` | `{"id"` 或 `"target"}` 手动切换活跃账号（失败自动回滚） |
+| POST | `/api/accounts/check` | `{"id"}` 在线校验与按需续期（省略 `id` 则校验全池） |
+| GET/PUT | `/api/accounts/policy` | 读取或更新自动切换策略 |
+| GET | `/api/hosted/hunt` | 获取住宅出口半自动筛选脱敏状态、进度、倒计时与待审候选摘要 |
+| POST | `/api/hosted/hunt/start` | 启动半自动筛选（`country`、`multiAccount`、`maxLatencyMs`、`minDownloadBytes`、`maxCandidates`） |
+| POST | `/api/hosted/hunt/stop` | 停止半自动筛选（未终审时自动清理本轮临时代理；已入 `awaiting_review` 则保留） |
+| GET | `/api/upgrade/status` | 获取当前版本、平台、升级策略、最新版本信息与升级进度 |
+| POST | `/api/upgrade/check` | 立即检查 GitHub 最新 Release（可选 `{"mirrorUrl":"..."}`） |
+| GET/PUT/POST | `/api/upgrade/policy` | 读取或更新并持久化在线升级策略（`autoCheck`、`checkIntervalHours`、`mirrorUrl`、`autoBackup`） |
+| POST | `/api/upgrade/apply` | 触发下载、SHA-256 校验、替换与重启（进行中返回 `409`，支持 `{"force":true}`） |
 | POST | `/api/shutdown` | 停服务并退出 |
 
 ## 配置与环境变量
@@ -299,6 +369,8 @@ Linux `~/.config/urnetd/urnetd.json`（0600，含密码哈希）。
 | `URNET_PUBLIC_HOST` | 空 | 节点对外地址，`auto` 自动查公网 IP |
 | `URNETD_PASSWORD` | 空 | 启动时直接写入面板密码（适合自动化部署） |
 | `URNET_API_URL` | `https://api.bringyour.com` | 官方 API |
+| `URNETD_UPDATE_REPO` | `jiema123/URnetworkProxy` | 覆盖在线升级检查的 GitHub 仓库（`owner/repo`） |
+| `URNETD_UPDATE_API` | 空 | 覆盖 Release API 地址（便于测试或私有镜像） |
 | `URNET_HELP_IMG` | 空 | 替换面板里那张授权码示意图 |
 
 ## 安全说明
@@ -312,7 +384,7 @@ Linux `~/.config/urnetd/urnetd.json`（0600，含密码哈希）。
 
 ## 已知限制
 
-- 凭据约 30 天过期。有账号密码可以自动续期，否则到期重新拿一次授权码
+- JWT 约 30 天过期；服务会每 6 小时检查，并在剩余 5 天内按官方 `/auth/network-refresh` 或 `/auth/refresh` 接口自动续期，不要求保存账号密码。刷新失败且保存了账号密码时才回退到重新登录；官方拒绝续期时仍需重新授权。长期自动化凭据应使用官方 API Key（`urn_…`），它不是 JWT，且当前 socksproxy 的 `--auth-state` 接受范围尚未验证支持 API Key。
 - 同一账号并发多个桥接实例时，平台可能限流（429），建议只跑一个
 - 依赖官方未公开文档的接口，平台侧改动可能让某些功能失效
 - Windows 版没有「导入 Shadowrocket」（苹果独占），也没有按进程组优雅退出；
