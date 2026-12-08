@@ -746,6 +746,9 @@ func TestHostedHuntAPIRoutesAndWebUI(t *testing.T) {
 	if keepResp.StatusCode != http.StatusOK {
 		t.Fatalf("keep POST failed: %d", keepResp.StatusCode)
 	}
+	if got := s.hostedHuntSnapshot(); got.Status == huntStatusAwaitingReview || got.Candidate == nil || !got.Candidate.Kept {
+		t.Fatalf("kept Hunt candidate must leave awaiting_review and remain marked kept, got %+v", got)
+	}
 }
 
 func TestHostedReputationDefaultFlagsAndForceKeep(t *testing.T) {
@@ -1119,5 +1122,180 @@ func TestHostedShadowrocketURIs(t *testing.T) {
 	// Invalid scheme
 	if _, _, _, err := hostedShadowrocketURIs(hostedProxyState{HTTPSURL: "http://1.2.3.4:8080"}); err == nil {
 		t.Fatalf("expected error for http:// URL")
+	}
+}
+
+func TestHostedMultiAccountExportsFollowActiveAccount(t *testing.T) {
+	_, s := setupTestEnv(t)
+	if err := setPassword("hosted-multi-account"); err != nil {
+		t.Fatal(err)
+	}
+	jwtA := makeTestJWT("hosted-a", "Hosted A", "ua", "", 20*24*time.Hour)
+	jwtB := makeTestJWT("hosted-b", "Hosted B", "ub", "", 20*24*time.Hour)
+	a, err := s.addOrUpdateAccount("token", jwtA, "", "", "Alpha", 1, true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.addOrUpdateAccount("token", jwtB, "", "", "Beta", 2, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setProxy := func(id, client, proxy, https string) {
+		t.Helper()
+		if err := updateConf(func(c *savedConf) error {
+			st := hostedAccountState{Proxy: hostedProxyState{Owned: true, Kept: true, ClientID: client, ProxyID: proxy, ProviderID: "provider-" + client, Country: "US", HTTPSURL: https}}
+			setHostedAccountState(c, id, st)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setProxy(a.ID, "client-A", "proxy-A", "https://a.example:443")
+	setProxy(b.ID, "client-B", "proxy-B", "https://b.example:443")
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/network/proxies" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		client, proxy := "client-A", "proxy-A"
+		if tok == jwtB {
+			client, proxy = "client-B", "proxy-B"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"clients":[{"client_id":%q,"proxy_client":{"proxy_id":%q}}]}`, client, proxy)
+	}))
+	defer api.Close()
+	t.Setenv("URNET_API_URL", api.URL)
+	for _, tc := range []struct{ id, alias, client, proxy, https string }{{a.ID, "Alpha", "client-A", "proxy-A", "https://a.example:443"}, {b.ID, "Beta", "client-B", "proxy-B", "https://b.example:443"}, {a.ID, "Alpha", "client-A", "proxy-A", "https://a.example:443"}} {
+		switchReq := httptest.NewRequest(http.MethodPost, "/api/accounts/switch", strings.NewReader(fmt.Sprintf(`{"target":%q}`, tc.id)))
+		switchRec := httptest.NewRecorder()
+		s.handleAccountSwitch(switchRec, switchReq)
+		if switchRec.Code != http.StatusOK {
+			t.Fatalf("account switch to %s failed: %d %s", tc.id, switchRec.Code, switchRec.Body.String())
+		}
+		status, err := s.hostedStatus()
+		if err != nil {
+			t.Fatal(err)
+		}
+		managed := status["managed"].(hostedProxyState)
+		if status["accountId"] != tc.id || status["accountAlias"] != tc.alias || managed.ClientID != tc.client || managed.HTTPSURL != tc.https {
+			t.Fatalf("status mismatch for %s: %#v", tc.id, status)
+		}
+		sr := httptest.NewRecorder()
+		s.handleHostedShadowrocket(sr, httptest.NewRequest(http.MethodGet, "/api/hosted/shadowrocket", nil))
+		var srBody map[string]any
+		if err := json.Unmarshal(sr.Body.Bytes(), &srBody); err != nil {
+			t.Fatal(err)
+		}
+		if sr.Code != 200 || srBody["accountId"] != tc.id || srBody["accountAlias"] != tc.alias || srBody["httpsProxyUrl"] != tc.https {
+			t.Fatalf("shadowrocket mismatch for %s: %d %#v", tc.id, sr.Code, srBody)
+		}
+		cl := httptest.NewRecorder()
+		s.handleHostedClash(cl, httptest.NewRequest(http.MethodGet, "/api/hosted/clash.yaml", nil))
+		u, _ := url.Parse(tc.https)
+		if cl.Code != 200 || !strings.Contains(cl.Body.String(), `server: "`+u.Hostname()+`"`) {
+			t.Fatalf("clash mismatch for %s: %d %s", tc.id, cl.Code, cl.Body.String())
+		}
+		qr := httptest.NewRecorder()
+		s.handleHostedQR(qr, httptest.NewRequest(http.MethodGet, "/api/hosted/qr", nil))
+		if qr.Code != 200 || !strings.HasPrefix(qr.Body.String(), "\x89PNG\r\n\x1a\n") {
+			t.Fatalf("QR missing for %s: %d", tc.id, qr.Code)
+		}
+		if managed.ProxyID != tc.proxy {
+			t.Fatalf("proxy id mismatch: %#v", managed)
+		}
+	}
+}
+
+func TestHostedStatusRemoteFailureAndMissingKeepLocalRecord(t *testing.T) {
+	_, s := setupTestEnv(t)
+	jwt := makeTestJWT("hosted-remote", "Remote", "u", "", 20*24*time.Hour)
+	acct, err := s.addOrUpdateAccount("token", jwt, "", "", "Remote", 1, true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := hostedProxyState{Owned: true, Kept: true, ClientID: "local-client", ProxyID: "local-proxy", HTTPSURL: "https://local.example:443"}
+	if err := updateConf(func(c *savedConf) error {
+		st := hostedAccountState{Proxy: local}
+		setHostedAccountState(c, acct.ID, st)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mode := "error"
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/network/proxies" {
+			w.WriteHeader(404)
+			return
+		}
+		if mode == "error" {
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{"error":{"message":"remote unavailable"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"clients":[{"client_id":"other-client"}]}`))
+	}))
+	defer api.Close()
+	t.Setenv("URNET_API_URL", api.URL)
+	status, err := s.hostedStatusForAccount(acct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status["remoteError"] == nil || status["managed"].(hostedProxyState).ClientID != "local-client" {
+		t.Fatalf("remote failure discarded local state: %#v", status)
+	}
+	mode = "missing"
+	status, err = s.hostedStatusForAccount(acct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status["remoteMissing"] != true || status["managed"].(hostedProxyState).ClientID != "local-client" {
+		t.Fatalf("remote missing discarded local state: %#v", status)
+	}
+}
+
+func TestHostedHuntAwaitingReviewDoesNotOverrideActiveAccount(t *testing.T) {
+	_, s := setupTestEnv(t)
+	a, err := s.addOrUpdateAccount("token", makeTestJWT("hunt-a", "Hunt A", "ua", "", 20*24*time.Hour), "", "", "Alpha", 1, true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.addOrUpdateAccount("token", makeTestJWT("hunt-b", "Hunt B", "ub", "", 20*24*time.Hour), "", "", "Beta", 2, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := hostedProxyState{Owned: true, Kept: true, ClientID: "kept-B", ProxyID: "proxy-B", ProviderID: "prov-B", Country: "US", HTTPSURL: "https://kept-b.example:443"}
+	if err := updateConf(func(c *savedConf) error {
+		st := hostedAccountState{Proxy: local}
+		setHostedAccountState(c, b.ID, st)
+		c.ActiveAccountID = b.ID
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.huntMu.Lock()
+	s.hunt = &hostedHuntRunner{status: huntStatusAwaitingReview, candidate: &hostedHuntCandidate{AccountID: a.ID, AccountAlias: "Alpha", ClientID: "candidate-A", ProxyID: "proxy-A", ProviderID: "prov-A"}}
+	s.huntMu.Unlock()
+	status, err := s.hostedStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status["accountId"] != b.ID || status["managed"].(hostedProxyState).ClientID != "kept-B" {
+		t.Fatalf("active account status was hijacked by Hunt candidate: %#v", status)
+	}
+	sr := httptest.NewRecorder()
+	s.handleHostedShadowrocket(sr, httptest.NewRequest(http.MethodGet, "/api/hosted/shadowrocket", nil))
+	var payload map[string]any
+	if err := json.Unmarshal(sr.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if sr.Code != 200 || payload["accountId"] != b.ID || payload["httpsProxyUrl"] != "https://kept-b.example:443" {
+		t.Fatalf("Shadowrocket export was hijacked: %d %#v", sr.Code, payload)
+	}
+	cl := httptest.NewRecorder()
+	s.handleHostedClash(cl, httptest.NewRequest(http.MethodGet, "/api/hosted/clash.yaml", nil))
+	if cl.Code != 200 || !strings.Contains(cl.Body.String(), `server: "kept-b.example"`) || strings.Contains(cl.Body.String(), "candidate-A") {
+		t.Fatalf("Clash export was hijacked: %d", cl.Code)
 	}
 }

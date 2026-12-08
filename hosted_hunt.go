@@ -17,6 +17,7 @@ const (
 	huntStatusIdle           = "idle"
 	huntStatusRunning        = "running"
 	huntStatusAwaitingReview = "awaiting_review"
+	huntStatusKept           = "kept"
 	huntStatusStopped        = "stopped"
 	huntStatusFailed         = "failed"
 
@@ -266,6 +267,10 @@ func (s *Server) hostedHuntSnapshot() hostedHuntSnapshot {
 			snap.Candidate.ScamTor = p.ScamTor
 			snap.Candidate.ScamHosting = p.ScamHosting
 			snap.Candidate.ScamBlacklist = p.ScamBlacklist
+			if p.Kept && snap.Status == huntStatusAwaitingReview {
+				snap.Status = huntStatusKept
+				snap.Phase = ""
+			}
 		}
 	}
 	return snap
@@ -283,11 +288,15 @@ func (s *Server) syncHuntAfterProxyChange(acctID string, kept, removed bool) {
 	now := time.Now().UTC()
 	if kept {
 		s.hunt.candidate.Kept = true
+		if s.hunt.status == huntStatusAwaitingReview {
+			s.hunt.status = huntStatusKept
+			s.hunt.phase = ""
+		}
 		s.hunt.updatedAt = &now
 		s.hunt.message = "候选已通过人工审核并保留"
 	} else if removed {
 		s.hunt.candidate = nil
-		if s.hunt.status == huntStatusAwaitingReview {
+		if s.hunt.status == huntStatusAwaitingReview || s.hunt.status == huntStatusKept {
 			s.hunt.status = huntStatusIdle
 			s.hunt.phase = ""
 			s.hunt.updatedAt = &now
@@ -363,10 +372,7 @@ type huntAccountCandidate struct {
 
 func (s *Server) eligibleHuntAccounts(multiAccount bool) ([]huntAccountCandidate, error) {
 	c := loadConf()
-	activeID := s.currentActiveAccountID()
-	if activeID == "" {
-		activeID = c.ActiveAccountID
-	}
+	activeID, _, _ := resolveAccountFromConf(c, "")
 
 	if !multiAccount {
 		acctID, _, err := s.hostedAccountToken()
@@ -533,7 +539,7 @@ func (s *Server) pickHuntAccount(ctx context.Context, cfg hostedHuntConfig, pref
 					break
 				}
 			}
-			if !stillRemote {
+			if !stillRemote && !st.Proxy.Kept {
 				st.Proxy = hostedProxyState{}
 				_ = updateConf(func(latest *savedConf) error {
 					migrateAccountsLocked(latest)
@@ -543,7 +549,7 @@ func (s *Server) pickHuntAccount(ctx context.Context, cfg hostedHuntConfig, pref
 			}
 		}
 
-		if len(existing) > 0 {
+		if len(existing) > 0 || (st.Proxy.Kept && st.Proxy.ClientID != "") {
 			if !cfg.MultiAccount {
 				return "", "", "", nil, errors.New("账号已有托管代理。为保护现有线路，已中止自动筛选，未创建或替换任何代理")
 			}

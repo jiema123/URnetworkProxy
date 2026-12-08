@@ -645,24 +645,57 @@ func (s *Server) activeAccountAuthPath() string {
 	return authState
 }
 
+func resolveAccountFromConf(c savedConf, targetAcctID string) (acctID, alias, path string) {
+	path = authState
+	target := strings.TrimSpace(targetAcctID)
+	if target != "" {
+		if idx := findAccountIndex(c.Accounts, target); idx >= 0 {
+			acct := c.Accounts[idx]
+			alias = acct.Alias
+			if alias == "" {
+				alias = acct.ID
+			}
+			if acct.AuthStatePath != "" {
+				path = acct.AuthStatePath
+			}
+			return acct.ID, alias, path
+		}
+		if target == "default" {
+			return "default", "默认账号", path
+		}
+		return target, target, path
+	}
+	if idx := findAccountIndex(c.Accounts, c.ActiveAccountID); idx >= 0 {
+		acct := c.Accounts[idx]
+		alias = acct.Alias
+		if alias == "" {
+			alias = acct.ID
+		}
+		if acct.AuthStatePath != "" {
+			path = acct.AuthStatePath
+		}
+		return acct.ID, alias, path
+	}
+	if len(c.Accounts) > 0 {
+		acct := c.Accounts[0]
+		alias = acct.Alias
+		if alias == "" {
+			alias = acct.ID
+		}
+		if acct.AuthStatePath != "" {
+			path = acct.AuthStatePath
+		}
+		return acct.ID, alias, path
+	}
+	if c.ActiveAccountID != "" {
+		return c.ActiveAccountID, c.ActiveAccountID, path
+	}
+	return "default", "默认账号", path
+}
+
 func (s *Server) activeAccountAndToken() (string, string, *jwtInfo, error) {
 	c := loadConf()
-	acctID := c.ActiveAccountID
-	path := authState
-	if idx := findAccountIndex(c.Accounts, acctID); idx >= 0 {
-		acctID = c.Accounts[idx].ID
-		if c.Accounts[idx].AuthStatePath != "" {
-			path = c.Accounts[idx].AuthStatePath
-		}
-	} else if len(c.Accounts) > 0 {
-		acctID = c.Accounts[0].ID
-		if c.Accounts[0].AuthStatePath != "" {
-			path = c.Accounts[0].AuthStatePath
-		}
-	}
-	if acctID == "" {
-		acctID = "default"
-	}
+	acctID, _, path := resolveAccountFromConf(c, "")
 	tok, err := readByJwt(path)
 	if err != nil {
 		return acctID, "", nil, fmt.Errorf("读取 URnetwork 凭据失败：%w", err)
@@ -1078,6 +1111,7 @@ func (s *Server) deleteAccount(target string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
+	var removedID string
 	var removedPath string
 	var wasActive bool
 	var nextActiveID string
@@ -1089,6 +1123,7 @@ func (s *Server) deleteAccount(target string) error {
 			return fmt.Errorf("找不到账号: %s", target)
 		}
 		acct := c.Accounts[idx]
+		removedID = acct.ID
 		wasActive = acct.ID == c.ActiveAccountID
 		removedPath = acct.AuthStatePath
 
@@ -1108,6 +1143,9 @@ func (s *Server) deleteAccount(target string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if removedID != "" {
+		s.syncHuntAfterProxyChange(removedID, false, true)
 	}
 
 	if removedPath != "" && strings.HasPrefix(filepath.Clean(removedPath), filepath.Clean(accountsDir())) {

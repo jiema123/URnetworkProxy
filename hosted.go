@@ -408,15 +408,14 @@ func (s *Server) hostedStatus() (map[string]any, error) {
 }
 
 func (s *Server) hostedStatusForAccount(targetAcctID string) (map[string]any, error) {
-	acctID, tok, err := s.hostedAccountTokenByID(targetAcctID)
-	if err != nil {
-		return nil, err
-	}
-	proxies, err := s.remoteHostedProxies(tok)
-	if err != nil {
-		return nil, err
-	}
 	c := loadConf()
+	target := strings.TrimSpace(targetAcctID)
+	if target != "" {
+		if findAccountIndex(c.Accounts, target) < 0 && !(target == "default" && len(c.Accounts) == 0) {
+			return nil, fmt.Errorf("未找到账号 %s", target)
+		}
+	}
+	acctID, alias, _ := resolveAccountFromConf(c, target)
 	st := getHostedAccountState(c, acctID)
 	local := st.Proxy
 	cutoff := time.Now().Add(-s.hostedRateLimitWindowDuration())
@@ -426,11 +425,49 @@ func (s *Server) hostedStatusForAccount(targetAcctID string) (map[string]any, er
 			recentCreates++
 		}
 	}
+
+	var proxies []hostedRemoteProxy
+	var remoteErr string
+	_, tok, err := s.hostedAccountTokenByID(acctID)
+	if err != nil {
+		if local.ClientID == "" {
+			return nil, err
+		}
+		remoteErr = err.Error()
+	} else {
+		proxies, err = s.remoteHostedProxies(tok)
+		if err != nil {
+			remoteErr = err.Error()
+		}
+	}
+
 	ids := make([]map[string]string, 0, len(proxies))
+	remoteHasLocal := false
 	for _, p := range proxies {
 		ids = append(ids, map[string]string{"clientId": p.ClientID, "proxyId": p.ProxyClient.ProxyID})
+		if local.ClientID != "" && p.ClientID == local.ClientID {
+			remoteHasLocal = true
+		}
 	}
-	return map[string]any{"accountId": acctID, "activeCount": len(proxies), "freeActiveCap": 1, "freeCreatePerMinute": 5, "createsLastMinute": recentCreates, "existing": ids, "managed": local, "residentialLockAvailable": false, "socksAvailable": false}, nil
+	remoteMissing := remoteErr == "" && local.ClientID != "" && !remoteHasLocal
+
+	out := map[string]any{
+		"accountId":                acctID,
+		"accountAlias":             alias,
+		"activeCount":              len(proxies),
+		"freeActiveCap":            1,
+		"freeCreatePerMinute":      5,
+		"createsLastMinute":        recentCreates,
+		"existing":                 ids,
+		"managed":                  local,
+		"remoteMissing":            remoteMissing,
+		"residentialLockAvailable": false,
+		"socksAvailable":           false,
+	}
+	if remoteErr != "" {
+		out["remoteError"] = remoteErr
+	}
+	return out, nil
 }
 
 func (s *Server) createHostedProxy(providerID, countryCode string) (hostedProxyState, error) {
@@ -599,13 +636,7 @@ func (s *Server) removeHostedProxyForAccount(targetAcctID string) (string, error
 }
 
 func (s *Server) resolveHostedAccountID(targetAcctID string) string {
-	acctID := strings.TrimSpace(targetAcctID)
-	if acctID == "" {
-		acctID = s.currentActiveAccountID()
-	}
-	if acctID == "" {
-		acctID = "default"
-	}
+	acctID, _, _ := resolveAccountFromConf(loadConf(), targetAcctID)
 	return acctID
 }
 
@@ -1149,8 +1180,9 @@ func (s *Server) handleHostedClash(w http.ResponseWriter, r *http.Request) {
 		writeHostedJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	acctID := s.resolveHostedAccountID(r.URL.Query().Get("accountId"))
-	p := getHostedAccountState(loadConf(), acctID).Proxy
+	c := loadConf()
+	acctID, _, _ := resolveAccountFromConf(c, r.URL.Query().Get("accountId"))
+	p := getHostedAccountState(c, acctID).Proxy
 	if !p.Kept || p.HTTPSURL == "" {
 		writeHostedJSON(w, 409, map[string]string{"error": "只有完成检查并保留的候选才能导出配置"})
 		return
@@ -1173,8 +1205,9 @@ func (s *Server) handleHostedSub(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "token 不对", http.StatusForbidden)
 		return
 	}
-	acctID := s.resolveHostedAccountID(r.URL.Query().Get("accountId"))
-	p := getHostedAccountState(loadConf(), acctID).Proxy
+	c := loadConf()
+	acctID, _, _ := resolveAccountFromConf(c, r.URL.Query().Get("accountId"))
+	p := getHostedAccountState(c, acctID).Proxy
 	if !p.Kept || p.HTTPSURL == "" {
 		writeHostedJSON(w, 409, map[string]string{"error": "只有完成检查并保留的候选才能导出配置"})
 		return
@@ -1195,8 +1228,9 @@ func (s *Server) handleHostedShadowrocket(w http.ResponseWriter, r *http.Request
 		writeHostedJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	acctID := s.resolveHostedAccountID(r.URL.Query().Get("accountId"))
-	p := getHostedAccountState(loadConf(), acctID).Proxy
+	c := loadConf()
+	acctID, alias, _ := resolveAccountFromConf(c, r.URL.Query().Get("accountId"))
+	p := getHostedAccountState(c, acctID).Proxy
 	if !p.Kept || p.HTTPSURL == "" {
 		writeHostedJSON(w, 409, map[string]string{"error": "只有完成检查并保留的候选才能导出"})
 		return
@@ -1207,6 +1241,8 @@ func (s *Server) handleHostedShadowrocket(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeHostedJSON(w, 200, map[string]string{
+		"accountId":     acctID,
+		"accountAlias":  alias,
 		"httpsProxyUrl": p.HTTPSURL,
 		"uri":           srURI,
 		"deepLink":      deepLink,
@@ -1220,8 +1256,9 @@ func (s *Server) handleHostedQR(w http.ResponseWriter, r *http.Request) {
 		writeHostedJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	acctID := s.resolveHostedAccountID(r.URL.Query().Get("accountId"))
-	p := getHostedAccountState(loadConf(), acctID).Proxy
+	c := loadConf()
+	acctID, _, _ := resolveAccountFromConf(c, r.URL.Query().Get("accountId"))
+	p := getHostedAccountState(c, acctID).Proxy
 	if !p.Kept || p.HTTPSURL == "" {
 		writeHostedJSON(w, 409, map[string]string{"error": "只有完成检查并保留的候选才能生成二维码"})
 		return
@@ -1246,8 +1283,9 @@ func (s *Server) handleHostedPushShadowrocket(w http.ResponseWriter, r *http.Req
 		writeHostedJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	acctID := s.resolveHostedAccountID(r.URL.Query().Get("accountId"))
-	p := getHostedAccountState(loadConf(), acctID).Proxy
+	c := loadConf()
+	acctID, alias, _ := resolveAccountFromConf(c, r.URL.Query().Get("accountId"))
+	p := getHostedAccountState(c, acctID).Proxy
 	if !p.Kept || p.HTTPSURL == "" {
 		writeHostedJSON(w, 409, map[string]string{"error": "只有完成检查并保留的候选才能导入 Shadowrocket"})
 		return
@@ -1259,22 +1297,26 @@ func (s *Server) handleHostedPushShadowrocket(w http.ResponseWriter, r *http.Req
 	}
 	if !supportsAppImportFn() {
 		writeHostedJSON(w, 501, map[string]string{
-			"error":    "当前系统没有可直接导入的代理客户端，请扫码或用复制链接",
-			"uri":      srURI,
-			"deepLink": deepLink,
+			"error":        "当前系统没有可直接导入的代理客户端，请扫码或用复制链接",
+			"accountId":    acctID,
+			"accountAlias": alias,
+			"uri":          srURI,
+			"deepLink":     deepLink,
 		})
 		return
 	}
 	if err := openURLFn(deepLink); err != nil {
 		writeHostedJSON(w, 500, map[string]string{
-			"error":    err.Error(),
-			"uri":      srURI,
-			"deepLink": deepLink,
+			"error":        err.Error(),
+			"accountId":    acctID,
+			"accountAlias": alias,
+			"uri":          srURI,
+			"deepLink":     deepLink,
 		})
 		return
 	}
 	s.note("[urnetd] 已把住宅出口推给 Shadowrocket: " + nodeName)
-	writeHostedJSON(w, 200, map[string]any{"ok": true, "uri": srURI, "deepLink": deepLink})
+	writeHostedJSON(w, 200, map[string]any{"ok": true, "accountId": acctID, "accountAlias": alias, "uri": srURI, "deepLink": deepLink})
 }
 
 func (s *Server) pushHostedSub(w http.ResponseWriter, r *http.Request, scheme, client, clientName string) {
@@ -1283,8 +1325,9 @@ func (s *Server) pushHostedSub(w http.ResponseWriter, r *http.Request, scheme, c
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	acctID := s.resolveHostedAccountID(r.URL.Query().Get("accountId"))
-	p := getHostedAccountState(loadConf(), acctID).Proxy
+	c := loadConf()
+	acctID, _, _ := resolveAccountFromConf(c, r.URL.Query().Get("accountId"))
+	p := getHostedAccountState(c, acctID).Proxy
 	if !p.Kept || p.HTTPSURL == "" {
 		writeHostedJSON(w, 409, map[string]string{"error": "只有完成检查并保留的候选才能导入配置"})
 		return

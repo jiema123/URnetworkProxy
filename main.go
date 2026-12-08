@@ -126,7 +126,7 @@ func defaultBinPath() string {
 var authStateBroken string
 
 // appVersion 打在 release notes 和 banner 里，方便确认对方跑的是哪个版本
-const appVersion = "1.2.0"
+const appVersion = "1.2.1"
 
 var (
 	binPath    = env("URNET_BIN", defaultBinPath())
@@ -1100,12 +1100,7 @@ func (s *Server) nodeURI(host string) string {
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	primary, addrs := lanAddrs()
 	conf := loadConf()
-	activeID := conf.ActiveAccountID
-	activeAlias := ""
-	if idx := findAccountIndex(conf.Accounts, activeID); idx >= 0 {
-		activeAlias = conf.Accounts[idx].Alias
-	}
-	activeAuth := s.activeAccountAuthPath()
+	activeID, activeAlias, activeAuth := resolveAccountFromConf(conf, "")
 	days := -1
 	if tok, err := readByJwt(activeAuth); err == nil {
 		if info, err := decodeJwt(tok); err == nil {
@@ -2549,7 +2544,8 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <div class="row" style="margin-top:10px">
             <a class="btn p" id="hunt-ping-link" target="_blank" rel="noopener">打开 Ping0 核查</a>
             <a class="btn p" id="hunt-scam-link" target="_blank" rel="noopener">打开 Scamalytics 核查</a>
-            <span class="muted">核查后请在下方「当前候选」填写风控分并点「通过并保留」</span>
+            <button class="btn" id="hunt-review-focus" style="display:none">查看/审核待审候选</button>
+            <span class="muted" id="hunt-review-hint">核查后请在下方「当前候选」填写风控分并点「通过并保留」</span>
           </div>
         </div>
         <details class="adv" style="margin-top:10px">
@@ -2818,7 +2814,7 @@ function fmtUp(s){if(s==null||s<0) return '—'; var h=Math.floor(s/3600),m=Math
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 
 var TITLES={dash:'仪表盘',regions:'地区',node:'节点',hosted:'住宅出口',accounts:'账号管理',settings:'设置'};
-var ACCT={activeAccountId:'',policy:null,accounts:[]}, acctSwitching=false, lastActiveAcctKey='';
+var ACCT={activeAccountId:'',policy:null,accounts:[]}, acctSwitching=false, lastActiveAcctKey='', lastActiveAcctId=null;
 function showView(v){
   var i, vs=document.querySelectorAll('.view');
   for(i=0;i<vs.length;i++) vs[i].classList.remove('on');
@@ -2880,7 +2876,17 @@ function paint(){
   paintAuth();
   paintTopAccount();
   setText('hosted-acct', S.activeAccount?(S.activeAccount+' ('+S.activeAccountId+')'):(S.activeAccountId||'默认'));
-  var curAcctKey=(S.activeAccountId||'')+'|'+(S.accountCount||0);
+  var curAcctId=S.activeAccountId||'';
+  if(lastActiveAcctId!==null && curAcctId!==lastActiveAcctId){
+    lastActiveAcctId=curAcctId;
+    resetHostedViewState();
+    hostedRefresh();
+    huntRefresh();
+  }else if(lastActiveAcctId===null){
+    lastActiveAcctId=curAcctId;
+    hostedReadiness();
+  }
+  var curAcctKey=curAcctId+'|'+(S.accountCount||0);
   if(curAcctKey!==lastActiveAcctKey){
     lastActiveAcctKey=curAcctKey;
     loadAccounts();
@@ -3102,7 +3108,8 @@ on('shutdown','click',async function(){
   document.body.innerHTML='<div style="padding:80px 20px;text-align:center;color:#8b8e95;font-size:14px">服务已停止，可以关闭这个页面了。<br><span style="font-size:12px">重新打开控制台：双击 URnetwork Console.app</span></div>';
 });
 var HOSTED=null, HUNT=null;
-var HOSTED_EXCLUDED=[], HOSTED_COUNTRY='', HOSTED_PROVIDERS=[], lastHostedFormKey='', lastHostedQRKey='';
+var HOSTED_EXCLUDED=[], HOSTED_COUNTRY='', HOSTED_PROVIDERS=[], lastHostedFormKey='', lastHostedQRKey='', hostedReqSeq=0, huntReviewFocus=false;
+function resetHostedViewState(){ huntReviewFocus=false; HOSTED=null; lastHostedFormKey=''; lastHostedQRKey=''; hostedReqSeq++; var qb=$('hosted-qr-box'); if(qb) qb.style.display='none'; setText('hosted-sr-uri','—'); }
 function hostedError(msg,isInfo){
   if(msg && !isInfo && /limit|额度|代理|1 分钟|429/i.test(msg)) msg+='（提示：若此账号托管额度受限，可在右上角或「账号」页手动切换其他账号）';
   var cls='err'+(msg?(isInfo?' ok':' bad'):'');
@@ -3134,7 +3141,9 @@ function hostedReputationBody(cand){
   return body;
 }
 function hostedDisplayCandidate(){
-  if(HUNT && HUNT.status==='awaiting_review' && HUNT.candidate && HUNT.candidate.clientId){
+  var activeId=(S&&S.activeAccountId)||'';
+  var review=HUNT&&HUNT.status==='awaiting_review'&&HUNT.candidate&&HUNT.candidate.clientId&&!HUNT.candidate.kept&&(HUNT.candidate.accountId===activeId||huntReviewFocus);
+  if(review){
     var c=HUNT.candidate;
     var sameAcct=HOSTED && HOSTED.accountId===c.accountId && HOSTED.managed && HOSTED.managed.clientId===c.clientId;
     return {
@@ -3160,7 +3169,7 @@ function hostedDisplayCandidate(){
       fromHunt: true
     };
   }
-  var p=HOSTED&&HOSTED.managed;
+  var p=HOSTED&&HOSTED.accountId===activeId&&HOSTED.managed;
   if(p && p.clientId){
     return {
       accountId: (HOSTED&&HOSTED.accountId)||'',
@@ -3189,6 +3198,9 @@ function hostedDisplayCandidate(){
 }
 function hostedReadiness(){
   var p=hostedDisplayCandidate();
+  var focus=$('hunt-review-focus');
+  var crossReview=HUNT&&HUNT.status==='awaiting_review'&&HUNT.candidate&&!HUNT.candidate.kept&&HUNT.candidate.accountId!==((S&&S.activeAccountId)||'');
+  if(focus){focus.style.display=crossReview?'inline-flex':'none';focus.onclick=function(){huntReviewFocus=true;hostedReadiness();};}
   $('hosted-current-card').style.display=(p&&p.clientId)?'block':'none';
   if(HOSTED && HOSTED.managed && HOSTED.managed.clientId){
     var m=HOSTED.managed;
@@ -3197,6 +3209,8 @@ function hostedReadiness(){
     setText('hosted-owned','无');
   }
   if(!p||!p.clientId){ lastHostedFormKey=''; lastHostedQRKey=''; return; }
+  if(HOSTED&&HOSTED.remoteError) hostedError('住宅出口本地记录已保留；远端状态暂不可核对。',true);
+  else if(HOSTED&&HOSTED.remoteMissing) hostedError('住宅出口本地记录已保留；远端暂未找到对应连接。',true);
   var sameAcct=!HOSTED || !HOSTED.accountId || p.accountId===HOSTED.accountId;
   setText('hosted-cand-acct', (p.accountAlias||p.accountId||'—') + (p.accountId?' ('+p.accountId+')':'') + (sameAcct?'':' · 多账号筛选命中（未切主 SOCKS5）'));
   setText('hosted-provider-id',p.providerId||'—'); setText('hosted-proxy-id',p.proxyId||'—');
@@ -3245,8 +3259,9 @@ function hostedReadiness(){
   }
 }
 async function hostedRefresh(keepMsg){
-  try{HOSTED=await get('/api/hosted/status');if(HOSTED.error)throw new Error(HOSTED.error);setText('hosted-count',(HOSTED.activeCount||0)+' / '+(HOSTED.freeActiveCap||1)+'（免费名额）');setText('hosted-rate',(HOSTED.createsLastMinute||0)+' / '+(HOSTED.freeCreatePerMinute||5));hostedReadiness();if(keepMsg!==true)hostedError('');document.querySelectorAll('[data-hosted-create]').forEach(function(b){b.disabled=(HOSTED.activeCount||0)>0||!!(HOSTED.managed&&HOSTED.managed.clientId)})}
-  catch(e){hostedError(e.message||'读取额度失败');setText('hosted-count','读取失败')}
+  var seq=++hostedReqSeq, acct=(S&&S.activeAccountId)||'';
+  try{var data=await get('/api/hosted/status');if(seq!==hostedReqSeq||acct!==((S&&S.activeAccountId)||''))return;HOSTED=data;if(HOSTED.error)throw new Error(HOSTED.error);setText('hosted-count',(HOSTED.activeCount||0)+' / '+(HOSTED.freeActiveCap||1)+'（免费名额）');setText('hosted-rate',(HOSTED.createsLastMinute||0)+' / '+(HOSTED.freeCreatePerMinute||5));if(keepMsg!==true)hostedError('');hostedReadiness();document.querySelectorAll('[data-hosted-create]').forEach(function(b){b.disabled=(HOSTED.activeCount||0)>0||!!(HOSTED.managed&&HOSTED.managed.clientId)})}
+  catch(e){if(seq!==hostedReqSeq)return;HOSTED=null;hostedReadiness();hostedError(e.message||'读取额度失败');setText('hosted-count','读取失败')}
 }
 async function hostedLoadLocations(){try{var out=await get('/api/hosted/locations');var select=$('hosted-country'), hSelect=$('hunt-country');(out.locations||[]).forEach(function(l){var label=l.name+' · '+l.countryCode+' · '+l.count;var o=document.createElement('option');o.value=l.countryCode;o.textContent=label;select.appendChild(o);if(hSelect){var o2=document.createElement('option');o2.value=l.countryCode;o2.textContent=label;hSelect.appendChild(o2);}})}catch(e){hostedError(e.message||'读取国家列表失败')}}
 on('hosted-refresh','click',hostedRefresh);
@@ -3263,10 +3278,11 @@ function hostedQueryForCand(cand){
   return (cand&&cand.accountId)?('?accountId='+encodeURIComponent(cand.accountId)):'';
 }
 async function loadHostedShadowrocketURI(acctId, expectedKey){
+  setText('hosted-sr-uri','—'); var seq=hostedReqSeq, active=(S&&S.activeAccountId)||'';
   try{
     var u='/api/hosted/shadowrocket'+(acctId?'?accountId='+encodeURIComponent(acctId):'');
     var r=await get(u);
-    if(lastHostedQRKey!==expectedKey) return;
+    if(seq!==hostedReqSeq||active!==((S&&S.activeAccountId)||'')||lastHostedQRKey!==expectedKey) return;
     if(r && !r.error){ setText('hosted-sr-uri', r.uri||r.httpsProxyUrl||'—'); }
   }catch(e){}
 }
@@ -3334,7 +3350,7 @@ function huntPaint(){
   var running=st==='running';
   if(chip){
     chip.className='chip '+(st==='awaiting_review'?'ok':(running?'warn':(st==='failed'?'bad':'')));
-    var cm={idle:'空闲',running:'运行中',awaiting_review:'待人工终审',stopped:'已停止',failed:'失败'};
+    var cm={idle:'空闲',running:'运行中',awaiting_review:'待人工终审',kept:'已保留',stopped:'已停止',failed:'失败'};
     chip.textContent=cm[st]||st;
   }
   setText('hunt-phase', huntPhaseLabel(st, HUNT.phase));
@@ -3525,13 +3541,14 @@ async function loadAccounts(){
 }
 async function switchAccountTo(id){
   if(!id||acctSwitching) return;
+  resetHostedViewState();
   acctSwitching=true; setTopAcctErr(''); setText('acct-list-err','正在切换活跃账号并重启代理…'); paintTopAccount(); paintAccountsList();
   try{
     var r=await post('/api/accounts/switch',{id:id});
     if(r.error) throw new Error(r.error);
     setText('acct-list-err','');
     await Promise.all([poll(),loadAccounts(),loadToken()]);
-    loadRegions(true); hostedRefresh();
+    loadRegions(true); hostedRefresh(); huntRefresh();
   }catch(e){
     var msg='切换账号失败: '+(e.message||'未知错误');
     setTopAcctErr(msg); setText('acct-list-err',msg);
