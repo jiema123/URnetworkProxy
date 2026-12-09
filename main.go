@@ -126,7 +126,7 @@ func defaultBinPath() string {
 var authStateBroken string
 
 // appVersion 打在 release notes 和 banner 里，方便确认对方跑的是哪个版本
-const appVersion = "1.2.1"
+const appVersion = "1.3.0"
 
 var (
 	binPath    = env("URNET_BIN", defaultBinPath())
@@ -2142,6 +2142,9 @@ func serve() {
 	mux.HandleFunc("/api/hosted/hunt", s.authWrap(s.handleHostedHunt))
 	mux.HandleFunc("/api/hosted/hunt/start", s.authWrap(s.handleHostedHuntStart))
 	mux.HandleFunc("/api/hosted/hunt/stop", s.authWrap(s.handleHostedHuntStop))
+	mux.HandleFunc("/api/hosted/family", s.authWrap(s.handleHostedFamily))
+	mux.HandleFunc("/api/hosted/family/export", s.authWrap(s.handleHostedFamilyExport))
+	mux.HandleFunc("/api/hosted/family/import", s.authWrap(s.handleHostedFamilyImport))
 	mux.HandleFunc("/api/upgrade/status", s.authWrap(s.handleUpgradeStatus))
 	mux.HandleFunc("/api/upgrade/check", s.authWrap(s.handleUpgradeCheck))
 	mux.HandleFunc("/api/upgrade/policy", s.authWrap(s.handleUpgradePolicy))
@@ -2359,6 +2362,10 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 18h16M6 14a8 8 0 1 1 12 0M9 14a4 4 0 1 1 6 0M12 14v4"/></svg>
       住宅出口
     </div>
+    <div class="nav" data-view="family">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/><path d="M9.5 20v-6h5v6"/></svg>
+      家庭 IP
+    </div>
     <div class="nav" data-view="accounts">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5"/><circle cx="17" cy="9" r="2.3"/><path d="M16.5 14.3c2.2.3 4 1.8 4 4.2"/></svg>
       账号
@@ -2509,9 +2516,9 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
 
     <section class="view" id="view-hosted">
       <div class="card">
-        <div class="hd"><span>托管 HTTPS 住宅出口筛选</span><button class="btn" id="hosted-refresh">刷新账号额度</button><button class="btn" id="hosted-goto-acct" style="margin-left:auto">切换账号</button></div>
+        <div class="hd"><span>托管 HTTPS 住宅出口筛选</span><span class="chip warn" id="hosted-cross-chip" style="display:none">跨账号操作（未切主 SOCKS5）</span><button class="btn" id="hosted-refresh">刷新账号额度</button><button class="btn" id="hosted-goto-family">全部家庭 IP</button><button class="btn" id="hosted-goto-acct" style="margin-left:auto">账号管理</button></div>
         <div class="muted" style="line-height:1.8">免费账号当前最多 1 条活跃托管代理、每分钟最多新建 5 条；HTTPS 可用，SOCKS5 与强制住宅筛选属于 Pro。闲置约 30 天的代理可能被回收。为保护现有线路，账号已有代理时本页不会创建、替换或删除它。住宅标签及风险评分需在 Ping0 / Scamalytics 人工核验，未核验会保持未通过。</div>
-        <div class="kv" style="margin-top:12px"><span>当前操作账号</span><b id="hosted-acct">—</b></div>
+        <div class="kv" style="margin-top:12px"><span>当前操作账号（不切换全局 SOCKS5）</span><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end"><select id="hosted-acct-sel" style="padding:4px 8px;font-size:12px;max-width:210px" title="选择要操作住宅出口的目标账号（不会切换全局 SOCKS5 主账号）"></select><b id="hosted-acct">—</b></div></div>
         <div class="kv"><span>账号托管代理占用</span><b id="hosted-count">读取中…</b></div>
         <div class="kv"><span>近一分钟创建次数</span><b id="hosted-rate">— / 5</b></div>
         <div class="kv"><span>本服务测试代理</span><b id="hosted-owned">无</b></div>
@@ -2519,7 +2526,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       </div>
       <div class="card" style="margin-top:14px">
         <div class="hd"><span>半自动筛选（Auto Hunt）</span><span class="chip" id="hunt-status-chip">空闲</span></div>
-        <div class="muted" style="margin-bottom:10px">自动串联抽样 → 建代理 → 初测 3 次 → 淘汰释放 → 等待 10 分钟复测 3 次；全部通过后停在「待人工终审」，绝不自动保留或切换全局 SOCKS5 主账号。</div>
+        <div class="muted" style="margin-bottom:10px">自动串联抽样 → 建代理 → 初测 3 次 → 淘汰释放 → 等待 3 分钟复测 3 次；全部通过后停在「待人工终审」，绝不自动保留或切换全局 SOCKS5 主账号。</div>
         <div class="row" style="margin-bottom:8px">
           <select id="hunt-country"><option value="">选择国家</option></select>
           <input id="hunt-max-cand" type="number" min="1" max="50" value="20" placeholder="最大尝试数 (默认20/上限50)" title="最大尝试候选数 (1-50)">
@@ -2557,12 +2564,19 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
       </div>
       <div class="card" style="margin-top:14px">
         <div class="hd"><span>按国家抽样 provider（quality 排序）</span></div>
-        <div class="row" style="margin-bottom:10px"><select id="hosted-country"><option value="">选择国家</option></select><button class="btn p" id="hosted-search">查询候选</button><button class="btn" id="hosted-more" disabled>排除已显示候选，再抽一批</button></div>
-        <div class="muted" style="margin-bottom:10px">免费账号不能要求平台只返回住宅出口。查询只读；生成候选 HTTPS 代理会占用账号唯一免费名额。</div>
+        <div class="row" style="margin-bottom:10px">
+          <select id="hosted-country"><option value="">选择国家</option></select>
+          <input id="hosted-min-speed" type="number" min="0" step="1" placeholder="估计速度 &gt; KiB/s（可选）" style="max-width:205px" title="筛选估计速度大于设定值的候选（KiB/s），留空或 <= 0 表示不限制">
+          <button class="btn p" id="hosted-search">查询候选</button>
+          <button class="btn" id="hosted-more" disabled>排除已显示候选，再抽一批</button>
+        </div>
+        <div class="muted" style="margin-bottom:10px">免费账号不能要求平台只返回住宅出口。查询只读；生成候选 HTTPS 代理会占用账号唯一免费名额。可输入估计速度阈值（KiB/s），仅保留大于该值的候选。</div>
         <div id="hosted-providers" class="muted">尚未查询</div>
       </div>
+      <div id="hosted-detail-slot">
       <div class="card" id="hosted-current-card" style="display:none;margin-top:14px">
         <div class="hd"><span>当前候选</span><span class="chip warn">HTTPS 托管代理</span><span class="chip ok" id="hosted-kept-chip" style="display:none">已保留</span></div>
+        <div class="kv" id="hosted-multi-proxy-row" style="display:none"><span>该账号下记录</span><select id="hosted-cand-sel" style="padding:4px 8px;font-size:12px;max-width:260px"></select></div>
         <div class="kv"><span>候选所属账号</span><b id="hosted-cand-acct">—</b></div>
         <div class="kv"><span>Provider client ID</span><b id="hosted-provider-id">—</b></div><div class="kv"><span>托管代理 ID</span><b id="hosted-proxy-id">—</b></div>
         <div id="hosted-current" class="uri" style="margin-bottom:12px">—</div>
@@ -2593,7 +2607,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
             </div>
           </div>
         </div>
-        <div class="muted" style="margin-bottom:10px">每轮会查询出口 3 次、验证 HTTPS 网页，并下载 3 个约 1 MiB 的小文件。间隔复测需在初测至少 10 分钟后。只有 6 次出口一致、目标国家匹配且风险检查通过后才能保留。保留只标记本地候选，不固定静态 IP。</div>
+        <div class="muted" style="margin-bottom:10px">每轮会查询出口 3 次、验证 HTTPS 网页，并下载 3 个约 1 MiB 的小文件。间隔复测需在初测至少 3 分钟后。只有 6 次出口一致、目标国家匹配且风险检查通过后才能保留。保留只标记本地候选，不固定静态 IP。</div>
         <pre id="hosted-checks">暂无检测结果</pre>
         <div class="field" style="margin-top:14px">
           <label>人工记录 Ping0 / Scamalytics（页面查询失败就留空；不能按未查到视为安全）</label>
@@ -2605,6 +2619,72 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <div class="err" id="hosted-cand-error"></div>
           <div class="muted" style="margin-top:8px">只有点击「通过并保留」后，才能启用 Shadowrocket 扫码/一键导入以及 Clash Verge / FlClash 订阅推送和配置下载（含约 7.6 万条黑名单与去广告规则），不会自动切换当前节点。</div>
         </div>
+      </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-family">
+      <div class="card">
+        <div class="hd">
+          <span>全局家庭 IP 管理</span>
+          <span class="chip" id="family-total-chip">0 条</span>
+          <span class="chip ok" id="family-kept-chip">已保留 0</span>
+          <span class="chip warn" id="family-pending-chip">待核验 0</span>
+          <div class="right">
+            <button class="btn" id="family-refresh">刷新</button>
+            <button class="btn" id="family-export">导出 JSON</button>
+            <button class="btn p" id="family-import-toggle">导入 JSON</button>
+            <button class="btn" id="family-goto-hosted">去住宅出口筛选</button>
+          </div>
+        </div>
+        <div class="muted" style="line-height:1.7;margin-bottom:10px">集中查看并管理所有账号已生成的家庭 / 住宅 IP 记录。所有操作均按目标账号与代理 ID 执行，无需切换当前主 SOCKS5 账号，也不会影响当前代理连接。</div>
+        <div class="row">
+          <input id="family-q" placeholder="搜索账号别名、accountId、国家、出口 IP、城市、ISP 或 clientId">
+          <select id="family-filter" style="max-width:170px">
+            <option value="all">全部状态</option>
+            <option value="kept">仅已保留</option>
+            <option value="pending">仅未保留/测试中</option>
+          </select>
+        </div>
+        <div class="err" id="family-msg"></div>
+      </div>
+
+      <div class="card" id="family-import-box" style="display:none;margin-top:14px">
+        <div class="hd">
+          <span>导入家庭 IP 记录（JSON）</span>
+          <button class="btn" id="family-import-cancel" style="margin-left:auto">收起</button>
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <input type="file" id="family-import-file" accept=".json,application/json" style="flex:1">
+          <select id="family-import-mode" style="max-width:240px">
+            <option value="merge">智能去重合并（保留未冲突数据）</option>
+            <option value="skip_existing">跳过已存在同 clientId 记录</option>
+          </select>
+        </div>
+        <textarea id="family-import-text" rows="6" placeholder="选择上方 JSON 文件或直接粘贴导出的家庭 IP JSON 内容…" style="width:100%;font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--text);background:#1a1c20;border:1px solid var(--line);border-radius:10px;padding:10px;resize:vertical"></textarea>
+        <div class="row" style="margin-top:10px">
+          <button class="btn p" id="family-import-submit">执行导入</button>
+          <span class="muted">将严格校验格式、国家代码、HTTPS 地址和风控字段，去重后原子保存至本地 0600 配置。</span>
+        </div>
+        <div class="err" id="family-import-msg"></div>
+      </div>
+
+      <div id="family-detail-wrap" style="display:none;margin-top:14px">
+        <div class="card" style="padding:10px 16px;margin-bottom:-2px;border-bottom-left-radius:0;border-bottom-right-radius:0;background:#1a1c20">
+          <div class="row">
+            <b style="font-size:13px" id="family-detail-title">家庭 IP 详情管理（跨账号免切换）</b>
+            <button class="btn" id="family-detail-close" style="margin-left:auto;padding:5px 10px;font-size:12px">收起详情</button>
+          </div>
+        </div>
+        <div id="family-detail-slot"></div>
+      </div>
+
+      <div class="card" style="margin-top:14px">
+        <div class="hd">
+          <span>已生成家庭 IP 列表</span>
+          <span class="muted" id="family-list-count">0 条</span>
+        </div>
+        <div id="family-list" class="muted">加载中…</div>
       </div>
     </section>
 
@@ -2813,9 +2893,21 @@ async function postWithStatus(u,b){var r=await fetch(u,{method:'POST',headers:{'
 function fmtUp(s){if(s==null||s<0) return '—'; var h=Math.floor(s/3600),m=Math.floor(s%3600/60); return (h?h+'h ':'')+m+'m'}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 
-var TITLES={dash:'仪表盘',regions:'地区',node:'节点',hosted:'住宅出口',accounts:'账号管理',settings:'设置'};
-var ACCT={activeAccountId:'',policy:null,accounts:[]}, acctSwitching=false, lastActiveAcctKey='', lastActiveAcctId=null;
+var TITLES={dash:'仪表盘',regions:'地区',node:'节点',hosted:'住宅出口',family:'家庭 IP',accounts:'账号管理',settings:'设置'};
+var ACCT={activeAccountId:'',policy:null,accounts:[]}, acctSwitching=false, lastActiveAcctKey='', lastActiveAcctId=null, currentViewName='dash';
+function mountHostedDetailCard(v){
+  var card=$('hosted-current-card'), hSlot=$('hosted-detail-slot'), fSlot=$('family-detail-slot'), fWrap=$('family-detail-wrap');
+  if(!card||!hSlot) return;
+  if(v==='family' && familySelected && fSlot && fWrap){
+    if(card.parentNode!==fSlot) fSlot.appendChild(card);
+    fWrap.style.display='block';
+  }else{
+    if(fWrap) fWrap.style.display='none';
+    if(card.parentNode!==hSlot) hSlot.appendChild(card);
+  }
+}
 function showView(v){
+  currentViewName=v;
   var i, vs=document.querySelectorAll('.view');
   for(i=0;i<vs.length;i++) vs[i].classList.remove('on');
   var t=$('view-'+v); if(t) t.classList.add('on');
@@ -2823,10 +2915,12 @@ function showView(v){
   for(i=0;i<ns.length;i++) ns[i].classList.toggle('on', ns[i].getAttribute('data-view')===v);
   setText('page-title', TITLES[v]||'仪表盘');
   try{ localStorage.setItem('urnetdView', v); }catch(e){}
+  mountHostedDetailCard(v);
   if(v==='node'){ lastNodeKey=''; paintNode(); }
   if(v==='dash'){ paintQuick(); }
   if(v==='accounts'){ loadAccounts(); }
-  if(v==='hosted'){ hostedRefresh(); huntRefresh(); }
+  if(v==='hosted'){ paintHostedAccountSel(); hostedRefresh(); huntRefresh(); }
+  if(v==='family'){ familyRefresh(); }
   if(v==='settings'){ loadUpgradeStatus(); }
 }
 
@@ -2875,12 +2969,17 @@ function paint(){
   setText('region-count', S.regionCount?('共 '+S.regionCount+' 个地区'):'');
   paintAuth();
   paintTopAccount();
-  setText('hosted-acct', S.activeAccount?(S.activeAccount+' ('+S.activeAccountId+')'):(S.activeAccountId||'默认'));
+  paintHostedAccountSel();
   var curAcctId=S.activeAccountId||'';
   if(lastActiveAcctId!==null && curAcctId!==lastActiveAcctId){
+    var prevActive=lastActiveAcctId;
     lastActiveAcctId=curAcctId;
-    resetHostedViewState();
-    hostedRefresh();
+    if(!hostedTargetAccountId || hostedTargetAccountId===prevActive){
+      hostedTargetAccountId='';
+      hostedTargetClientId='';
+      resetHostedViewState();
+      hostedRefresh();
+    }
     huntRefresh();
   }else if(lastActiveAcctId===null){
     lastActiveAcctId=curAcctId;
@@ -3107,8 +3206,43 @@ on('shutdown','click',async function(){
   try{ await fetch('/api/shutdown',{method:'POST'}); }catch(e){}
   document.body.innerHTML='<div style="padding:80px 20px;text-align:center;color:#8b8e95;font-size:14px">服务已停止，可以关闭这个页面了。<br><span style="font-size:12px">重新打开控制台：双击 URnetwork Console.app</span></div>';
 });
-var HOSTED=null, HUNT=null;
-var HOSTED_EXCLUDED=[], HOSTED_COUNTRY='', HOSTED_PROVIDERS=[], lastHostedFormKey='', lastHostedQRKey='', hostedReqSeq=0, huntReviewFocus=false;
+var HOSTED=null, HUNT=null, FAMILY=null, FAMILY_HOSTED=null, familySelected=null;
+var HOSTED_EXCLUDED=[], HOSTED_COUNTRY='', HOSTED_PROVIDERS=[], HOSTED_RAW_COUNT=0, HOSTED_LAST_RAW_COUNT=0;
+var lastHostedFormKey='', lastHostedQRKey='', hostedReqSeq=0, huntReviewFocus=false, hostedTargetAccountId='', hostedTargetClientId='';
+function hostedEffectiveAccountId(){ return hostedTargetAccountId || (S&&S.activeAccountId) || ''; }
+function paintHostedAccountSel(){
+  var sel=$('hosted-acct-sel'), cross=$('hosted-cross-chip');
+  var list=(ACCT&&ACCT.accounts)||[], activeId=(S&&S.activeAccountId)||'', effId=hostedEffectiveAccountId();
+  if(sel){
+    var sig=list.map(function(a){return a.id+':'+a.alias}).join('|');
+    if(sel.getAttribute('data-sig')!==sig){
+      sel.innerHTML='';
+      if(!list.length){
+        var o0=document.createElement('option'); o0.value=''; o0.textContent='默认账号'; sel.appendChild(o0);
+      }else{
+        for(var i=0;i<list.length;i++){
+          var a=list[i], o=document.createElement('option');
+          o.value=a.id;
+          o.textContent=a.alias+(a.networkName&&a.networkName!==a.alias?' ('+a.networkName+')':'');
+          sel.appendChild(o);
+        }
+      }
+      sel.setAttribute('data-sig',sig);
+    }
+    if(effId) sel.value=effId;
+  }
+  var label='默认';
+  for(var j=0;j<list.length;j++){
+    if(list[j].id===effId){ label=list[j].alias+' ('+list[j].id+')'; break; }
+  }
+  if(label==='默认'){
+    if(effId && (!activeId || effId===activeId) && S && S.activeAccount) label=S.activeAccount+' ('+effId+')';
+    else if(effId) label=effId;
+    else if(S&&S.activeAccount) label=S.activeAccount+(S.activeAccountId?' ('+S.activeAccountId+')':'');
+  }
+  setText('hosted-acct', label);
+  if(cross) cross.style.display=(effId && activeId && effId!==activeId)?'inline-flex':'none';
+}
 function resetHostedViewState(){ huntReviewFocus=false; HOSTED=null; lastHostedFormKey=''; lastHostedQRKey=''; hostedReqSeq++; var qb=$('hosted-qr-box'); if(qb) qb.style.display='none'; setText('hosted-sr-uri','—'); }
 function hostedError(msg,isInfo){
   if(msg && !isInfo && /limit|额度|代理|1 分钟|429/i.test(msg)) msg+='（提示：若此账号托管额度受限，可在右上角或「账号」页手动切换其他账号）';
@@ -3138,11 +3272,42 @@ function hostedReputationBody(cand){
   var ping=$('hosted-ping0').value,shared=$('hosted-shared').value,scam=$('hosted-scam').value;
   var body={ping0:ping===''?null:Number(ping),shared:shared===''?null:Number(shared),scamalytics:scam===''?null:Number(scam),flags:hostedComposeFlags(),residential:$('hosted-residential').checked,proxy:$('hosted-proxy-flag').checked,vpn:$('hosted-vpn-flag').checked,tor:$('hosted-tor-flag').checked,hosting:$('hosted-hosting-flag').checked,blacklist:$('hosted-blacklist-flag').checked};
   if(cand&&cand.accountId) body.accountId=cand.accountId;
+  if(cand&&cand.clientId) body.clientId=cand.clientId;
   return body;
 }
+function hostedNormalizeManaged(src){
+  if(!src || !src.managed || !src.managed.clientId) return null;
+  var p=src.managed;
+  return {
+    accountId: src.accountId||'',
+    accountAlias: src.accountAlias||src.accountId||'当前账号',
+    providerId: p.providerId||'',
+    proxyId: p.proxyId||'',
+    clientId: p.clientId||'',
+    country: p.country||'',
+    httpsProxyUrl: p.httpsProxyUrl||'',
+    checks: p.checks||[],
+    kept: !!p.kept,
+    ping0Score: p.ping0Score,
+    ping0Shared: p.ping0Shared,
+    scamScore: p.scamScore,
+    scamFlags: p.scamFlags,
+    scamResidential: !!p.scamResidential,
+    scamProxy: !!p.scamProxy,
+    scamVpn: !!p.scamVpn,
+    scamTor: !!p.scamTor,
+    scamHosting: !!p.scamHosting,
+    scamBlacklist: !!p.scamBlacklist,
+    fromHunt: false,
+    proxies: src.proxies||[]
+  };
+}
 function hostedDisplayCandidate(){
-  var activeId=(S&&S.activeAccountId)||'';
-  var review=HUNT&&HUNT.status==='awaiting_review'&&HUNT.candidate&&HUNT.candidate.clientId&&!HUNT.candidate.kept&&(HUNT.candidate.accountId===activeId||huntReviewFocus);
+  if(currentViewName==='family' && familySelected){
+    return hostedNormalizeManaged(FAMILY_HOSTED);
+  }
+  var effId=hostedEffectiveAccountId();
+  var review=HUNT&&HUNT.status==='awaiting_review'&&HUNT.candidate&&HUNT.candidate.clientId&&!HUNT.candidate.kept&&(HUNT.candidate.accountId===effId||huntReviewFocus);
   if(review){
     var c=HUNT.candidate;
     var sameAcct=HOSTED && HOSTED.accountId===c.accountId && HOSTED.managed && HOSTED.managed.clientId===c.clientId;
@@ -3169,37 +3334,16 @@ function hostedDisplayCandidate(){
       fromHunt: true
     };
   }
-  var p=HOSTED&&HOSTED.accountId===activeId&&HOSTED.managed;
-  if(p && p.clientId){
-    return {
-      accountId: (HOSTED&&HOSTED.accountId)||'',
-      accountAlias: (S&&S.activeAccount)||(HOSTED&&HOSTED.accountId)||'当前账号',
-      providerId: p.providerId||'',
-      proxyId: p.proxyId||'',
-      clientId: p.clientId||'',
-      country: p.country||'',
-      httpsProxyUrl: p.httpsProxyUrl||'',
-      checks: p.checks||[],
-      kept: !!p.kept,
-      ping0Score: p.ping0Score,
-      ping0Shared: p.ping0Shared,
-      scamScore: p.scamScore,
-      scamFlags: p.scamFlags,
-      scamResidential: !!p.scamResidential,
-      scamProxy: !!p.scamProxy,
-      scamVpn: !!p.scamVpn,
-      scamTor: !!p.scamTor,
-      scamHosting: !!p.scamHosting,
-      scamBlacklist: !!p.scamBlacklist,
-      fromHunt: false
-    };
+  if(HOSTED && (!effId || HOSTED.accountId===effId) && HOSTED.managed && HOSTED.managed.clientId){
+    return hostedNormalizeManaged(HOSTED);
   }
   return null;
 }
 function hostedReadiness(){
+  mountHostedDetailCard(currentViewName);
   var p=hostedDisplayCandidate();
   var focus=$('hunt-review-focus');
-  var crossReview=HUNT&&HUNT.status==='awaiting_review'&&HUNT.candidate&&!HUNT.candidate.kept&&HUNT.candidate.accountId!==((S&&S.activeAccountId)||'');
+  var crossReview=HUNT&&HUNT.status==='awaiting_review'&&HUNT.candidate&&!HUNT.candidate.kept&&HUNT.candidate.accountId!==hostedEffectiveAccountId();
   if(focus){focus.style.display=crossReview?'inline-flex':'none';focus.onclick=function(){huntReviewFocus=true;hostedReadiness();};}
   $('hosted-current-card').style.display=(p&&p.clientId)?'block':'none';
   if(HOSTED && HOSTED.managed && HOSTED.managed.clientId){
@@ -3208,11 +3352,34 @@ function hostedReadiness(){
   }else{
     setText('hosted-owned','无');
   }
+  var multiRow=$('hosted-multi-proxy-row'), candSel=$('hosted-cand-sel');
+  if(multiRow && candSel){
+    var plist=(p&&!p.fromHunt&&p.proxies&&p.proxies.length>1)?p.proxies:[];
+    if(plist.length>1 && currentViewName!=='family'){
+      multiRow.style.display='flex';
+      var psig=plist.map(function(x){return x.clientId+':'+(x.kept?'1':'0')}).join('|');
+      if(candSel.getAttribute('data-sig')!==psig){
+        candSel.innerHTML='';
+        for(var pi=0;pi<plist.length;pi++){
+          var xp=plist[pi], op=document.createElement('option');
+          op.value=xp.clientId;
+          op.textContent=(xp.country||'—')+' · '+xp.clientId+(xp.kept?' (已保留)':' (测试中)');
+          candSel.appendChild(op);
+        }
+        candSel.setAttribute('data-sig',psig);
+      }
+      candSel.value=p.clientId;
+    }else{
+      multiRow.style.display='none';
+    }
+  }
   if(!p||!p.clientId){ lastHostedFormKey=''; lastHostedQRKey=''; return; }
-  if(HOSTED&&HOSTED.remoteError) hostedError('住宅出口本地记录已保留；远端状态暂不可核对。',true);
-  else if(HOSTED&&HOSTED.remoteMissing) hostedError('住宅出口本地记录已保留；远端暂未找到对应连接。',true);
-  var sameAcct=!HOSTED || !HOSTED.accountId || p.accountId===HOSTED.accountId;
-  setText('hosted-cand-acct', (p.accountAlias||p.accountId||'—') + (p.accountId?' ('+p.accountId+')':'') + (sameAcct?'':' · 多账号筛选命中（未切主 SOCKS5）'));
+  var srcStatus=(currentViewName==='family'&&familySelected)?FAMILY_HOSTED:HOSTED;
+  if(srcStatus&&srcStatus.remoteError) hostedError('住宅出口本地记录已保留；远端状态暂不可核对（'+srcStatus.remoteError+'）。',true);
+  else if(srcStatus&&srcStatus.remoteMissing) hostedError('住宅出口本地记录已保留；远端暂未找到对应连接。',true);
+  var activeId=(S&&S.activeAccountId)||'';
+  var isCross=activeId && p.accountId && p.accountId!==activeId;
+  setText('hosted-cand-acct', (p.accountAlias||p.accountId||'—') + (p.accountId?' ('+p.accountId+')':'') + (isCross?' · 跨账号管理（未切主 SOCKS5）':''));
   setText('hosted-provider-id',p.providerId||'—'); setText('hosted-proxy-id',p.proxyId||'—');
   setText('hosted-current',p.httpsProxyUrl||(p.fromHunt?'保留后点击“复制 HTTPS URL”或“下载 Clash 配置”获取（凭据仅存本机 0600 配置）':'接口未返回 HTTPS URL'));
   $('hosted-ping-link').href=p.checks&&p.checks.length?'https://ping0.cc/ip/'+encodeURIComponent(p.checks[0].ip):'https://ping0.cc/';
@@ -3227,9 +3394,9 @@ function hostedReadiness(){
   var keptEl=$('hosted-kept-chip'); if(keptEl) keptEl.style.display=p.kept?'inline-flex':'none';
   $('hosted-test-initial').disabled=!!p.fromHunt||(p.checks&&p.checks.length>0);
   $('hosted-test-delayed').disabled=!!p.fromHunt||!(p.checks&&p.checks.length===3);
-  var acctQ=p.accountId?('accountId='+encodeURIComponent(p.accountId)):'';
-  var clashUrl='/api/hosted/clash.yaml?client=clash'+(acctQ?('&'+acctQ):'');
-  var flclashUrl='/api/hosted/clash.yaml?client=flclash'+(acctQ?('&'+acctQ):'');
+  var qStr=hostedQueryForCand(p), qAnd=qStr?('&'+qStr.slice(1)):'';
+  var clashUrl='/api/hosted/clash.yaml?client=clash'+qAnd;
+  var flclashUrl='/api/hosted/clash.yaml?client=flclash'+qAnd;
   $('hosted-copy').disabled=!p.kept;
   if($('hosted-copy-sr')) $('hosted-copy-sr').disabled=!p.kept;
   if($('hosted-push-sr')) $('hosted-push-sr').disabled=!p.kept||$('hosted-push-sr').getAttribute('data-busy')==='1';
@@ -3248,8 +3415,8 @@ function hostedReadiness(){
     if(qrKey!==lastHostedQRKey){
       lastHostedQRKey=qrKey;
       var qImg=$('hosted-qr');
-      if(qImg){ qImg.src='/api/hosted/qr?'+(acctQ?(acctQ+'&'):'')+'t='+Date.now(); }
-      loadHostedShadowrocketURI(p.accountId||'', qrKey);
+      if(qImg){ qImg.src='/api/hosted/qr?'+(qStr?(qStr.slice(1)+'&'):'')+'t='+Date.now(); }
+      loadHostedShadowrocketURI(p.accountId||'', p.clientId||'', qrKey);
     }
   }else{
     lastHostedQRKey='';
@@ -3259,30 +3426,201 @@ function hostedReadiness(){
   }
 }
 async function hostedRefresh(keepMsg){
-  var seq=++hostedReqSeq, acct=(S&&S.activeAccountId)||'';
-  try{var data=await get('/api/hosted/status');if(seq!==hostedReqSeq||acct!==((S&&S.activeAccountId)||''))return;HOSTED=data;if(HOSTED.error)throw new Error(HOSTED.error);setText('hosted-count',(HOSTED.activeCount||0)+' / '+(HOSTED.freeActiveCap||1)+'（免费名额）');setText('hosted-rate',(HOSTED.createsLastMinute||0)+' / '+(HOSTED.freeCreatePerMinute||5));if(keepMsg!==true)hostedError('');hostedReadiness();document.querySelectorAll('[data-hosted-create]').forEach(function(b){b.disabled=(HOSTED.activeCount||0)>0||!!(HOSTED.managed&&HOSTED.managed.clientId)})}
-  catch(e){if(seq!==hostedReqSeq)return;HOSTED=null;hostedReadiness();hostedError(e.message||'读取额度失败');setText('hosted-count','读取失败')}
+  var seq=++hostedReqSeq, acct=hostedEffectiveAccountId(), cid=hostedTargetClientId||'';
+  paintHostedAccountSel();
+  var u='/api/hosted/status';
+  var qs=[];
+  if(acct) qs.push('accountId='+encodeURIComponent(acct));
+  if(cid) qs.push('clientId='+encodeURIComponent(cid));
+  if(qs.length) u+='?'+qs.join('&');
+  try{
+    var data=await get(u);
+    if(seq!==hostedReqSeq||acct!==hostedEffectiveAccountId())return;
+    HOSTED=data;
+    if(HOSTED.error)throw new Error(HOSTED.error);
+    setText('hosted-count',(HOSTED.activeCount||0)+' / '+(HOSTED.freeActiveCap||1)+'（免费名额）');
+    setText('hosted-rate',(HOSTED.createsLastMinute||0)+' / '+(HOSTED.freeCreatePerMinute||5));
+    if(keepMsg!==true)hostedError('');
+    hostedReadiness();
+    document.querySelectorAll('[data-hosted-create]').forEach(function(b){b.disabled=(HOSTED.activeCount||0)>0||!!(HOSTED.managed&&HOSTED.managed.clientId)});
+  }
+  catch(e){
+    if(seq!==hostedReqSeq)return;
+    HOSTED=null; hostedReadiness(); hostedError(e.message||'读取额度失败'); setText('hosted-count','读取失败');
+  }
 }
-async function hostedLoadLocations(){try{var out=await get('/api/hosted/locations');var select=$('hosted-country'), hSelect=$('hunt-country');(out.locations||[]).forEach(function(l){var label=l.name+' · '+l.countryCode+' · '+l.count;var o=document.createElement('option');o.value=l.countryCode;o.textContent=label;select.appendChild(o);if(hSelect){var o2=document.createElement('option');o2.value=l.countryCode;o2.textContent=label;hSelect.appendChild(o2);}})}catch(e){hostedError(e.message||'读取国家列表失败')}}
+async function hostedLoadLocations(){try{var q=hostedEffectiveAccountId()?('?accountId='+encodeURIComponent(hostedEffectiveAccountId())):'';var out=await get('/api/hosted/locations'+q);var select=$('hosted-country'), hSelect=$('hunt-country');if(select)select.innerHTML='<option value="">选择国家</option>';if(hSelect)hSelect.innerHTML='<option value="">选择国家</option>';(out.locations||[]).forEach(function(l){var label=l.name+' · '+l.countryCode+' · '+l.count;var o=document.createElement('option');o.value=l.countryCode;o.textContent=label;select.appendChild(o);if(hSelect){var o2=document.createElement('option');o2.value=l.countryCode;o2.textContent=label;hSelect.appendChild(o2);}})}catch(e){hostedError(e.message||'读取国家列表失败')}}
 on('hosted-refresh','click',hostedRefresh);
-async function hostedLoadProviders(next){var cc=$('hosted-country').value;if(!cc){hostedError('先选目标国家');return}if(!next){HOSTED_EXCLUDED=[];HOSTED_PROVIDERS=[];HOSTED_COUNTRY=cc;setText('hosted-providers','查询中…')}else if(cc!==HOSTED_COUNTRY){hostedError('目标国家已改变，请点“查询候选”开始新一轮');return}$('hosted-more').disabled=true;hostedError('');try{var q='/api/hosted/providers?country='+encodeURIComponent(cc);if(HOSTED_EXCLUDED.length)q+='&exclude='+encodeURIComponent(HOSTED_EXCLUDED.join(','));var data=await get(q);var ps=data.providers||[];ps.forEach(function(p){if(p.client_id&&HOSTED_EXCLUDED.indexOf(p.client_id)<0)HOSTED_EXCLUDED.push(p.client_id);HOSTED_PROVIDERS.push(p)});if(!ps.length&&!next){setText('hosted-providers','当前国家没有返回候选');return}var html='<div class="muted" style="margin-bottom:8px">已排除 '+HOSTED_EXCLUDED.length+' 个 provider</div><div style="overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th align="left">Provider ID</th><th>Tier</th><th>国家 / 城市</th><th>估计速度</th><th>平台信誉记录</th><th></th></tr></thead><tbody>';HOSTED_PROVIDERS.forEach(function(p){html+='<tr><td style="padding:8px 4px;word-break:break-all">'+esc(p.client_id)+'</td><td align="center">'+esc(p.tier)+'</td><td>'+esc(p.country||'')+' '+esc(p.city||'')+'</td><td align="center">'+(p.has_estimated_bytes_per_second?Math.round(p.estimated_bytes_per_second/1024)+' KiB/s':'未测')+'</td><td>'+esc(p.reputation_failed||'无记录')+'</td><td><button class="btn" data-hosted-create="'+esc(p.client_id)+'">创建测试代理</button></td></tr>'});html+='</tbody></table></div>';setHTML('hosted-providers',html);$('hosted-more').disabled=ps.length===0;hostedRefresh()}catch(e){hostedError(e.message||'provider 查询失败')}}
+on('hosted-acct-sel','change',function(){hostedTargetAccountId=this.value||'';hostedTargetClientId='';resetHostedViewState();hostedRefresh();});
+on('hosted-cand-sel','change',function(){hostedTargetClientId=this.value||'';lastHostedFormKey='';lastHostedQRKey='';hostedRefresh(true);});
+function hostedMinSpeedValue(){
+  var el=$('hosted-min-speed');
+  if(!el) return 0;
+  var v=Number(el.value);
+  return (v>0 && Number.isFinite(v))?v:0;
+}
+function hostedRenderProviders(){
+  if(!HOSTED_COUNTRY) return;
+  var minK=hostedMinSpeedValue();
+  var list=HOSTED_PROVIDERS.filter(function(p){
+    if(minK<=0) return true;
+    return p.has_estimated_bytes_per_second && p.estimated_bytes_per_second > minK*1024;
+  });
+  var summary=minK>0
+    ? ('筛选命中 '+list.length+' / 已抽样 '+HOSTED_RAW_COUNT+' 个候选（估计速度 > '+minK+' KiB/s）· 已排除 '+HOSTED_EXCLUDED.length+' 个 provider')
+    : ('共显示 '+list.length+' 个候选 · 已排除 '+HOSTED_EXCLUDED.length+' 个 provider');
+  if(!list.length){
+    var emptyMsg=HOSTED_RAW_COUNT>0
+      ? ('<div class="muted" style="margin-bottom:8px">'+summary+'</div><div class="muted">当前已抽样 '+HOSTED_RAW_COUNT+' 个候选，暂无估计速度 > '+minK+' KiB/s 的结果；可调低阈值或点击「排除已显示候选，再抽一批」。</div>')
+      : '当前国家没有返回候选';
+    setHTML('hosted-providers', emptyMsg);
+    return;
+  }
+  var html='<div class="muted" style="margin-bottom:8px">'+summary+'</div><div style="overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th align="left">Provider ID</th><th>Tier</th><th>国家 / 城市</th><th>估计速度</th><th>平台信誉记录</th><th></th></tr></thead><tbody>';
+  list.forEach(function(p){
+    html+='<tr><td style="padding:8px 4px;word-break:break-all">'+esc(p.client_id)+'</td><td align="center">'+esc(p.tier)+'</td><td>'+esc(p.country||'')+' '+esc(p.city||'')+'</td><td align="center">'+(p.has_estimated_bytes_per_second?Math.round(p.estimated_bytes_per_second/1024)+' KiB/s':'未测')+'</td><td>'+esc(p.reputation_failed||'无记录')+'</td><td><button class="btn" data-hosted-create="'+esc(p.client_id)+'">创建测试代理</button></td></tr>';
+  });
+  html+='</tbody></table></div>';
+  setHTML('hosted-providers',html);
+  var dis=(HOSTED&&((HOSTED.activeCount||0)>0||!!(HOSTED.managed&&HOSTED.managed.clientId)));
+  document.querySelectorAll('[data-hosted-create]').forEach(function(b){b.disabled=!!dis;});
+}
+async function hostedLoadProviders(next){
+  var cc=$('hosted-country').value;
+  if(!cc){hostedError('先选目标国家');return}
+  if(!next){HOSTED_EXCLUDED=[];HOSTED_PROVIDERS=[];HOSTED_RAW_COUNT=0;HOSTED_LAST_RAW_COUNT=0;HOSTED_COUNTRY=cc;setText('hosted-providers','查询中…')}
+  else if(cc!==HOSTED_COUNTRY){hostedError('目标国家已改变，请点“查询候选”开始新一轮');return}
+  $('hosted-more').disabled=true;hostedError('');
+  try{
+    var minK=hostedMinSpeedValue(), acct=hostedEffectiveAccountId();
+    var q='/api/hosted/providers?country='+encodeURIComponent(cc);
+    if(acct) q+='&accountId='+encodeURIComponent(acct);
+    if(minK>0) q+='&minSpeedKbps='+encodeURIComponent(String(minK));
+    if(HOSTED_EXCLUDED.length) q+='&exclude='+encodeURIComponent(HOSTED_EXCLUDED.join(','));
+    var data=await get(q);
+    if(data.error) throw new Error(data.error);
+    var ps=data.providers||[], inspected=data.inspectedClientIds||[];
+    inspected.forEach(function(id){if(id&&HOSTED_EXCLUDED.indexOf(id)<0)HOSTED_EXCLUDED.push(id);});
+    ps.forEach(function(p){
+      if(p.client_id&&HOSTED_EXCLUDED.indexOf(p.client_id)<0)HOSTED_EXCLUDED.push(p.client_id);
+      var exists=HOSTED_PROVIDERS.some(function(x){return x.client_id===p.client_id});
+      if(!exists) HOSTED_PROVIDERS.push(p);
+    });
+    var rawC=(data.rawCount!=null)?data.rawCount:ps.length;
+    HOSTED_RAW_COUNT+=rawC;
+    HOSTED_LAST_RAW_COUNT=rawC;
+    hostedRenderProviders();
+    $('hosted-more').disabled=(rawC===0);
+    hostedRefresh(true);
+  }catch(e){hostedError(e.message||'provider 查询失败')}
+}
 on('hosted-search','click',function(){hostedLoadProviders(false)});
 on('hosted-more','click',function(){hostedLoadProviders(true)});
-on('hosted-providers','click',async function(e){var b=e.target.closest('[data-hosted-create]');if(!b)return;if(!confirm('将创建一条 HTTPS 托管测试代理，占用免费账号唯一名额。现有代理不会被修改。继续？'))return;b.disabled=true;hostedError('创建测试代理中…',true);try{var r=await post('/api/hosted/create',{providerId:b.getAttribute('data-hosted-create'),country:$('hosted-country').value});if(r.error)throw new Error(r.error);await hostedRefresh(true);hostedError('已创建；URL 凭据仅写入本机权限受限配置。',true)}catch(e){hostedError(e.message||'创建失败');b.disabled=false}});
-async function hostedTest(phase){hostedError(phase==='initial'?'正在通过候选代理连续查询 3 次…':'正在进行间隔复测…',true);try{var r=await post('/api/hosted/test',{phase:phase});if(r.error)throw new Error(r.error);await hostedRefresh(true);hostedError('测试完成；核对国家和 IP 是否一致，再人工查 Ping0 / Scamalytics。',true)}catch(e){hostedError(e.message||'测试失败')}}
-on('hosted-test-initial','click',function(){hostedTest('initial')});on('hosted-test-delayed','click',function(){hostedTest('delayed')});
-on('hosted-save-reputation','click',async function(){var cand=hostedDisplayCandidate();try{var body=hostedReputationBody(cand);var r=await post('/api/hosted/reputation',body);if(r.error)throw new Error(r.error);lastHostedFormKey='';await Promise.all([hostedRefresh(true),huntRefresh()]);hostedError('已保存人工检测记录。',true)}catch(e){hostedError(e.message||'保存失败')}});
-on('hosted-keep','click',async function(){var cand=hostedDisplayCandidate();try{var repBody=hostedReputationBody(cand);var repRes=await post('/api/hosted/reputation',repBody);if(repRes.error)throw new Error(repRes.error);var body={};if(cand&&cand.accountId)body.accountId=cand.accountId;var res=await postWithStatus('/api/hosted/keep',body);if(res.status===409){var errMsg=(res.data&&res.data.error)||'候选尚未通过门槛';hostedError(errMsg);var canForce=!/没有本工具创建的测试代理|需完成首次|出口 IP 测试不完整|6 次出口测试中存在失败/.test(errMsg);if(canForce&&confirm(errMsg+'\n\n是否忽略 Ping0/Scamalytics 门槛，强制保留这条已通过 6 次测速的候选（可立即导出 Shadowrocket / Clash）？')){body.force=true;res=await postWithStatus('/api/hosted/keep',body);if(res.status>=400||(res.data&&res.data.error))throw new Error((res.data&&res.data.error)||'强制保留失败')}else{return}}else if(res.status>=400||(res.data&&res.data.error)){throw new Error((res.data&&res.data.error)||'候选尚未通过门槛')}lastHostedFormKey='';await Promise.all([hostedRefresh(true),huntRefresh()]);hostedError('候选已保留，可以复制到 Shadowrocket 或下载 Clash 配置。',true)}catch(e){hostedError(e.message||'候选尚未通过门槛')}});
-on('hosted-remove','click',async function(){if(!confirm('仅删除 urnetd 本工具创建的这条测试代理。此操作不可撤销，继续？'))return;var cand=hostedDisplayCandidate();try{var body={};if(cand&&cand.accountId)body.accountId=cand.accountId;var r=await post('/api/hosted/remove',body);if(r.error)throw new Error(r.error);lastHostedFormKey='';await Promise.all([hostedRefresh(true),huntRefresh()]);hostedError('本工具创建的测试代理已删除。',true)}catch(e){hostedError(e.message||'清理失败')}});
-function hostedQueryForCand(cand){
-  return (cand&&cand.accountId)?('?accountId='+encodeURIComponent(cand.accountId)):'';
-}
-async function loadHostedShadowrocketURI(acctId, expectedKey){
-  setText('hosted-sr-uri','—'); var seq=hostedReqSeq, active=(S&&S.activeAccountId)||'';
+on('hosted-min-speed','input',function(){if(HOSTED_COUNTRY && HOSTED_RAW_COUNT>0) hostedRenderProviders();});
+on('hosted-providers','click',async function(e){
+  var b=e.target.closest('[data-hosted-create]');if(!b)return;
+  if(!confirm('将创建一条 HTTPS 托管测试代理，占用当前操作账号的唯一免费名额。不会切换全局 SOCKS5 主账号，也不会修改现有代理。继续？'))return;
+  b.disabled=true;hostedError('创建测试代理中…',true);
   try{
-    var u='/api/hosted/shadowrocket'+(acctId?'?accountId='+encodeURIComponent(acctId):'');
+    var body={providerId:b.getAttribute('data-hosted-create'),country:$('hosted-country').value};
+    var acct=hostedEffectiveAccountId(); if(acct) body.accountId=acct;
+    var r=await post('/api/hosted/create',body);
+    if(r.error)throw new Error(r.error);
+    hostedTargetClientId=(r.proxy&&r.proxy.clientId)||'';
+    await Promise.all([hostedRefresh(true),loadAccounts(),familyRefresh()]);
+    hostedError('已创建；URL 凭据仅写入本机权限受限配置。',true);
+  }catch(e){hostedError(e.message||'创建失败');b.disabled=false}
+});
+async function hostedAfterDetailMutation(){
+  var tasks=[huntRefresh(),loadAccounts(),familyRefresh()];
+  if(currentViewName==='family' && familySelected){
+    tasks.push(openFamilyDetail(familySelected.accountId, familySelected.clientId, true));
+  }else{
+    tasks.push(hostedRefresh(true));
+  }
+  await Promise.all(tasks);
+}
+async function hostedTest(phase){
+  var cand=hostedDisplayCandidate();
+  hostedError(phase==='initial'?'正在通过候选代理连续查询 3 次…':'正在进行间隔复测…',true);
+  try{
+    var body={phase:phase};
+    if(cand&&cand.accountId) body.accountId=cand.accountId;
+    if(cand&&cand.clientId) body.clientId=cand.clientId;
+    var r=await post('/api/hosted/test',body);
+    if(r.error)throw new Error(r.error);
+    await hostedAfterDetailMutation();
+    hostedError('测试完成；核对国家和 IP 是否一致，再人工查 Ping0 / Scamalytics。',true);
+  }catch(e){hostedError(e.message||'测试失败')}
+}
+on('hosted-test-initial','click',function(){hostedTest('initial')});on('hosted-test-delayed','click',function(){hostedTest('delayed')});
+on('hosted-save-reputation','click',async function(){
+  var cand=hostedDisplayCandidate();
+  try{
+    var body=hostedReputationBody(cand);
+    var r=await post('/api/hosted/reputation',body);
+    if(r.error)throw new Error(r.error);
+    lastHostedFormKey='';
+    await hostedAfterDetailMutation();
+    hostedError('已保存人工检测记录。',true);
+  }catch(e){hostedError(e.message||'保存失败')}
+});
+on('hosted-keep','click',async function(){
+  var cand=hostedDisplayCandidate();
+  try{
+    var repBody=hostedReputationBody(cand);
+    var repRes=await post('/api/hosted/reputation',repBody);
+    if(repRes.error)throw new Error(repRes.error);
+    var body={};
+    if(cand&&cand.accountId)body.accountId=cand.accountId;
+    if(cand&&cand.clientId)body.clientId=cand.clientId;
+    var res=await postWithStatus('/api/hosted/keep',body);
+    if(res.status===409){
+      var errMsg=(res.data&&res.data.error)||'候选尚未通过门槛';
+      hostedError(errMsg);
+      var canForce=!/没有本工具创建的测试代理|需完成首次|出口 IP 测试不完整|6 次出口测试中存在失败/.test(errMsg);
+      if(canForce&&confirm(errMsg+'\n\n是否忽略 Ping0/Scamalytics 门槛，强制保留这条已通过 6 次测速的候选（可立即导出 Shadowrocket / Clash）？')){
+        body.force=true;
+        res=await postWithStatus('/api/hosted/keep',body);
+        if(res.status>=400||(res.data&&res.data.error))throw new Error((res.data&&res.data.error)||'强制保留失败');
+      }else{return}
+    }else if(res.status>=400||(res.data&&res.data.error)){throw new Error((res.data&&res.data.error)||'候选尚未通过门槛')}
+    lastHostedFormKey='';
+    await hostedAfterDetailMutation();
+    hostedError('候选已保留，可以复制到 Shadowrocket 或下载 Clash 配置。',true);
+  }catch(e){hostedError(e.message||'候选尚未通过门槛')}
+});
+on('hosted-remove','click',async function(){
+  if(!confirm('仅删除 urnetd 本工具创建的这条测试代理。此操作不可撤销，继续？'))return;
+  var cand=hostedDisplayCandidate();
+  try{
+    var body={};
+    if(cand&&cand.accountId)body.accountId=cand.accountId;
+    if(cand&&cand.clientId)body.clientId=cand.clientId;
+    var r=await post('/api/hosted/remove',body);
+    if(r.error)throw new Error(r.error);
+    lastHostedFormKey='';
+    if(currentViewName==='family') closeFamilyDetail();
+    hostedTargetClientId='';
+    await Promise.all([hostedRefresh(true),huntRefresh(),loadAccounts(),familyRefresh()]);
+    hostedError('本工具创建的测试代理已删除。',true);
+  }catch(e){hostedError(e.message||'清理失败')}
+});
+function hostedQueryForCand(cand){
+  var qs=[];
+  if(cand&&cand.accountId) qs.push('accountId='+encodeURIComponent(cand.accountId));
+  if(cand&&cand.clientId) qs.push('clientId='+encodeURIComponent(cand.clientId));
+  return qs.length?('?'+qs.join('&')):'';
+}
+async function loadHostedShadowrocketURI(acctId, clientId, expectedKey){
+  setText('hosted-sr-uri','—');
+  try{
+    var qs=[];
+    if(acctId) qs.push('accountId='+encodeURIComponent(acctId));
+    if(clientId) qs.push('clientId='+encodeURIComponent(clientId));
+    var u='/api/hosted/shadowrocket'+(qs.length?('?'+qs.join('&')):'');
     var r=await get(u);
-    if(seq!==hostedReqSeq||active!==((S&&S.activeAccountId)||'')||lastHostedQRKey!==expectedKey) return;
+    if(lastHostedQRKey!==expectedKey) return;
     if(r && !r.error){ setText('hosted-sr-uri', r.uri||r.httpsProxyUrl||'—'); }
   }catch(e){}
 }
@@ -3321,10 +3659,27 @@ bindHostedPush('hosted-push-sr','/api/hosted/push-shadowrocket','导入 Shadowro
 bindHostedPush('hosted-push-clash','/api/hosted/push-clash','导入 Clash Verge','会把当前住宅出口节点订阅加进 Clash Verge 并切换为当前配置（含内置 Shadowrocket 黑名单分流与约 7.6 万条去广告规则）。\n原配置不会被删除，之后可以切回去。继续？');
 bindHostedPush('hosted-push-flclash','/api/hosted/push-flclash','导入 FlClash','会把当前住宅出口节点订阅加进 FlClash 并切换为当前配置（含内置 Shadowrocket 黑名单分流与约 7.6 万条去广告规则）。\n原配置不会被删除，之后可以切回去。继续？');
 on('hosted-goto-acct','click',function(){showView('accounts')});
+on('hosted-goto-family','click',function(){showView('family')});
+async function openHostedForAccount(acctId, clientId, focusDetail){
+  hostedTargetAccountId=acctId||'';
+  hostedTargetClientId=clientId||'';
+  huntReviewFocus=false;
+  lastHostedFormKey='';
+  lastHostedQRKey='';
+  paintHostedAccountSel();
+  showView('hosted');
+  await hostedRefresh(true);
+  if(focusDetail){
+    var card=$('hosted-current-card');
+    if(card && card.style.display!=='none'){ card.scrollIntoView({behavior:'smooth',block:'start'}); return; }
+  }
+  var sel=$('hosted-country');
+  if(sel) sel.focus();
+}
 
 function huntPhaseLabel(st,ph){
   var sm={idle:'空闲',running:'筛选中',awaiting_review:'待人工终审',stopped:'已停止',failed:'已结束(未通过)'};
-  var pm={searching_providers:'查询候选 provider',creating_proxy:'创建测试代理',initial_testing:'初测 3 次中',cleaning_up:'淘汰清理中',rate_limited_wait:'限频冷却等待',waiting_delayed:'等待 10 分钟复测',delayed_testing:'间隔复测 3 次中'};
+  var pm={searching_providers:'查询候选 provider',creating_proxy:'创建测试代理',initial_testing:'初测 3 次中',cleaning_up:'淘汰清理中',rate_limited_wait:'限频冷却等待',waiting_delayed:'等待 3 分钟复测',delayed_testing:'间隔复测 3 次中'};
   if(st==='running') return pm[ph]||ph||'运行中';
   return sm[st]||st||'空闲';
 }
@@ -3516,9 +3871,25 @@ function paintAccountsList(){
     html+='网络: '+esc(a.networkName||'—')+' · 来源: '+esc(a.source||'—')+(a.userAuth?' · 账号: '+esc(a.userAuth):'')+(a.finger?' · 指纹: '+esc(a.finger):'');
     html+='<br>有效期: '+(a.daysLeft>=0?(esc(a.daysLeft)+' 天 ('+esc(a.expiresAt||'')+')'):'未知')+(a.hasCred?' · 已存续期备用凭据':'')+(cdText?' · <span style="color:#f7c46b">'+esc(cdText)+'</span>':'');
     if(a.lastError) html+='<br><span style="color:#ff9d9d">最近错误'+(a.lastErrorCode?' ['+esc(a.lastErrorCode)+']':'')+': '+esc(a.lastError)+'</span>';
+    if(a.hosted && a.hosted.hasProxy){
+      var h=a.hosted;
+      var hBadge=h.kept?'<span class="chip ok">家庭 IP 已保留</span>':'<span class="chip warn">住宅 IP 测试中 ('+(h.passedChecks||0)+'/6)</span>';
+      var hMeta='国家 '+(h.country||'—')+(h.exitIp?(' · 出口 '+h.exitIp):'')+(h.city?(' ('+h.city+')'):'')+' · 测速 '+(h.passedChecks||0)+'/6';
+      if(h.avgLatencyMs) hMeta+=' · '+h.avgLatencyMs+'ms';
+      if(h.ping0Score!=null || h.scamScore!=null) hMeta+=' · Ping0:'+(h.ping0Score!=null?h.ping0Score:'—')+'/Scam:'+(h.scamScore!=null?h.scamScore:'—');
+      if(h.proxyCount>1) hMeta+=' · 共 '+h.proxyCount+' 条记录';
+      html+='<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+hBadge+'<span>'+esc(hMeta)+' · client '+esc(h.clientId||'—')+'</span></div>';
+    }else{
+      html+='<br>家庭 IP: 尚未生成';
+    }
     html+='</div>';
     html+='<div class="row" style="margin-top:10px">';
     html+='<button class="btn p" data-act="switch" data-id="'+esc(a.id)+'"'+(a.active||acctSwitching?' disabled':'')+'>'+(a.active?'使用中':'设为活跃')+'</button>';
+    if(a.hosted && a.hosted.hasProxy){
+      html+='<button class="btn" data-act="hosted-detail" data-id="'+esc(a.id)+'" data-cli="'+esc(a.hosted.clientId||'')+'">管理家庭 IP</button>';
+    }else{
+      html+='<button class="btn" data-act="hosted-manage" data-id="'+esc(a.id)+'">添加/筛选住宅 IP</button>';
+    }
     html+='<button class="btn" data-act="check" data-id="'+esc(a.id)+'">校验/续期</button>';
     html+='<button class="btn" data-act="toggle" data-id="'+esc(a.id)+'" data-en="'+(a.enabled?'1':'0')+'">'+(a.enabled?'移出自动池':'加入自动池')+'</button>';
     html+='<button class="btn" data-act="up" data-id="'+esc(a.id)+'" data-pr="'+esc(a.priority)+'"'+(i===0?' disabled':'')+'>上移</button>';
@@ -3536,7 +3907,7 @@ function paintAccountsList(){
 async function loadAccounts(){
   try{
     var r=await get('/api/accounts');
-    if(r && !r.error){ ACCT=r; paintTopAccount(); paintPolicy(); paintAccountsList(); }
+    if(r && !r.error){ ACCT=r; paintTopAccount(); paintPolicy(); paintAccountsList(); paintHostedAccountSel(); }
   }catch(e){}
 }
 async function switchAccountTo(id){
@@ -3628,6 +3999,8 @@ on('acct-list','click',async function(e){
   var act=b.getAttribute('data-act'), id=b.getAttribute('data-id');
   setText('acct-list-err','');
   if(act==='switch'){ switchAccountTo(id); return; }
+  if(act==='hosted-detail'){ openHostedForAccount(id, b.getAttribute('data-cli')||'', true); return; }
+  if(act==='hosted-manage'){ openHostedForAccount(id, '', false); return; }
   if(act==='check'){
     b.disabled=true; setText('acct-list-err','正在校验账号…');
     try{
@@ -3694,6 +4067,237 @@ on('acct-list','click',async function(e){
       if(rd.error) throw new Error(rd.error);
       await Promise.all([poll(),loadAccounts(),loadToken()]);
     }catch(err){ setText('acct-list-err',err.message||'删除失败'); }
+  }
+});
+
+function setFamilyMsg(msg, isOk){
+  var el=$('family-msg'); if(!el) return;
+  el.className='err'+(msg?(isOk?' ok':' bad'):'');
+  el.textContent=msg||'';
+}
+function setFamilyImportMsg(msg, isOk){
+  var el=$('family-import-msg'); if(!el) return;
+  el.className='err'+(msg?(isOk?' ok':' bad'):'');
+  el.textContent=msg||'';
+}
+function closeFamilyDetail(){
+  familySelected=null;
+  FAMILY_HOSTED=null;
+  lastHostedFormKey='';
+  lastHostedQRKey='';
+  mountHostedDetailCard(currentViewName);
+  hostedReadiness();
+}
+async function openFamilyDetail(acctId, clientId, keepScroll){
+  familySelected={accountId:acctId||'', clientId:clientId||''};
+  lastHostedFormKey='';
+  lastHostedQRKey='';
+  mountHostedDetailCard(currentViewName);
+  setText('family-detail-title', '家庭 IP 详情管理 · 账号 '+acctId+(clientId?(' · '+clientId):''));
+  try{
+    var qs=[];
+    if(acctId) qs.push('accountId='+encodeURIComponent(acctId));
+    if(clientId) qs.push('clientId='+encodeURIComponent(clientId));
+    var data=await get('/api/hosted/status'+(qs.length?('?'+qs.join('&')):''));
+    if(data.error) throw new Error(data.error);
+    FAMILY_HOSTED=data;
+    hostedReadiness();
+    if(!keepScroll){
+      var wrap=$('family-detail-wrap');
+      if(wrap) wrap.scrollIntoView({behavior:'smooth',block:'start'});
+    }
+  }catch(e){
+    setFamilyMsg(e.message||'读取家庭 IP 详情失败', false);
+  }
+}
+function familyRenderList(){
+  var box=$('family-list'); if(!box) return;
+  var all=(FAMILY&&FAMILY.items)||[];
+  setText('family-total-chip', '共 '+all.length+' 条');
+  setText('family-kept-chip', '已保留 '+(FAMILY&&FAMILY.keptCount||0));
+  setText('family-pending-chip', '待核验 '+(FAMILY&&FAMILY.pendingCount||0));
+  var q=(($('family-q')&&$('family-q').value)||'').trim().toLowerCase();
+  var flt=($('family-filter')&&$('family-filter').value)||'all';
+  var items=all.filter(function(it){
+    if(flt==='kept' && !it.kept) return false;
+    if(flt==='pending' && it.kept) return false;
+    if(!q) return true;
+    var hay=[it.accountAlias,it.accountId,it.networkName,it.country,it.exitIp,it.exitCountry,it.city,it.isp,it.clientId,it.proxyId].join(' ').toLowerCase();
+    return hay.indexOf(q)>=0;
+  });
+  setText('family-list-count', items.length+' / '+all.length+' 条');
+  if(!all.length){
+    setHTML('family-list','<div class="muted" style="padding:10px 0">暂无已生成的家庭 / 住宅 IP 记录，可在「住宅出口」筛选生成，或点击上方「导入 JSON」。</div>');
+    return;
+  }
+  if(!items.length){
+    setHTML('family-list','<div class="muted" style="padding:10px 0">没有匹配的家庭 IP 记录。</div>');
+    return;
+  }
+  var html='<div style="display:grid;gap:10px">';
+  for(var i=0;i<items.length;i++){
+    var it=items[i];
+    var isSel=familySelected && familySelected.accountId===it.accountId && familySelected.clientId===it.clientId;
+    var stChip=it.kept?'<span class="chip ok">已保留</span>':'<span class="chip warn">未保留 ('+(it.passedChecks||0)+'/6)</span>';
+    var acctChip=it.accountActive?'<span class="chip ok">主 SOCKS5 活跃</span>':(it.accountMissing?'<span class="chip">仅本地记录</span>':'<span class="chip">非主号</span>');
+    var locParts=[];
+    if(it.country) locParts.push(it.country);
+    if(it.exitIp) locParts.push('出口 '+it.exitIp);
+    if(it.city) locParts.push(it.city);
+    if(it.asn) locParts.push('AS'+it.asn);
+    if(it.isp) locParts.push(it.isp);
+    var scoreParts=[];
+    if(it.ping0Score!=null) scoreParts.push('Ping0 '+it.ping0Score+(it.ping0Shared!=null?(' (共享 '+it.ping0Shared+')'):''));
+    if(it.scamScore!=null) scoreParts.push('Scam '+it.scamScore);
+    if(it.scamFlags) scoreParts.push('标记: '+it.scamFlags);
+    var createdStr=it.createdAt?new Date(it.createdAt).toLocaleString():'—';
+    html+='<div style="background:#181a1f;border:1px solid '+(isSel?'rgba(59,130,246,.65)':'var(--line)')+';border-radius:12px;padding:12px">';
+    html+='<div class="row" style="margin-bottom:6px">';
+    html+='<b style="font-size:14px">'+esc(it.accountAlias||it.accountId)+'</b>';
+    html+='<span class="muted">('+esc(it.accountId)+')</span>';
+    html+=acctChip+stChip;
+    if(!it.owned) html+='<span class="chip">导入记录</span>';
+    html+='<span class="muted" style="margin-left:auto">'+esc(createdStr)+'</span>';
+    html+='</div>';
+    html+='<div class="muted" style="line-height:1.75">';
+    html+='出口信息: '+esc(locParts.join(' · ')||'尚未测速')+' · 测速 '+(it.passedChecks||0)+'/6'+(it.avgLatencyMs?(' · 平均 '+it.avgLatencyMs+' ms'):'');
+    html+='<br>Client ID: '+esc(it.clientId)+(it.proxyId?(' · Proxy ID: '+esc(it.proxyId)):'')+(it.maskedHttpsUrl?(' · 代理: '+esc(it.maskedHttpsUrl)):'');
+    if(scoreParts.length) html+='<br>风控核验: '+esc(scoreParts.join(' · '));
+    html+='</div>';
+    html+='<div class="row" style="margin-top:10px">';
+    html+='<button class="btn p" data-fact="detail" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'">管理详情</button>';
+    html+='<button class="btn" data-fact="copy" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'"'+(it.kept?'':' disabled')+'>复制 HTTPS URL</button>';
+    html+='<button class="btn" data-fact="clash" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'"'+(it.kept?'':' disabled')+'>下载 Clash</button>';
+    html+='<button class="btn" data-fact="flclash" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'"'+(it.kept?'':' disabled')+'>下载 FlClash</button>';
+    html+='<button class="btn" data-fact="push-sr" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'"'+(it.kept?'':' disabled')+'>导入 Shadowrocket</button>';
+    if(it.owned && !it.kept){
+      html+='<button class="btn d" data-fact="remove-remote" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'" style="margin-left:auto">淘汰并删除</button>';
+    }else{
+      html+='<button class="btn d" data-fact="remove-local" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'" style="margin-left:auto">移除本地记录</button>';
+    }
+    html+='</div></div>';
+  }
+  html+='</div>';
+  setHTML('family-list', html);
+}
+async function familyRefresh(){
+  try{
+    var r=await get('/api/hosted/family');
+    if(r.error) throw new Error(r.error);
+    FAMILY=r;
+    familyRenderList();
+  }catch(e){
+    setFamilyMsg(e.message||'读取家庭 IP 列表失败', false);
+  }
+}
+on('family-refresh','click',function(){ setFamilyMsg('',true); familyRefresh(); });
+on('family-goto-hosted','click',function(){ showView('hosted'); });
+on('family-detail-close','click',closeFamilyDetail);
+on('family-q','input',familyRenderList);
+on('family-filter','change',familyRenderList);
+on('family-export','click',async function(){
+  var b=this; b.disabled=true; setFamilyMsg('',true);
+  try{
+    var r=await fetch('/api/hosted/family/export');
+    if(r.status===401){ location.href='/login'; return; }
+    if(!r.ok) throw new Error('导出失败 (HTTP '+r.status+')');
+    var txt=await r.text();
+    var blob=new window.Blob([txt],{type:'application/json;charset=utf-8'});
+    var url=URL.createObjectURL(blob);
+    var a=document.createElement('a');
+    a.href=url;
+    a.download='urnetd-family-ips-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function(){URL.revokeObjectURL(url);},1500);
+    setFamilyMsg('已导出所有家庭 IP 记录 JSON 文件。', true);
+  }catch(e){
+    setFamilyMsg(e.message||'导出失败', false);
+  }finally{ b.disabled=false; }
+});
+on('family-import-toggle','click',function(){
+  var box=$('family-import-box'); if(!box) return;
+  var show=box.style.display==='none';
+  box.style.display=show?'block':'none';
+  if(show) setFamilyImportMsg('',true);
+});
+on('family-import-cancel','click',function(){
+  var box=$('family-import-box'); if(box) box.style.display='none';
+});
+on('family-import-file','change',async function(){
+  var f=this.files&&this.files[0];
+  if(!f) return;
+  try{
+    var txt=await f.text();
+    if($('family-import-text')) $('family-import-text').value=txt;
+    setFamilyImportMsg('已读取文件 '+f.name+'，请确认后点「执行导入」。', true);
+  }catch(e){
+    setFamilyImportMsg('读取文件失败', false);
+  }
+});
+on('family-import-submit','click',async function(){
+  var raw=($('family-import-text')&&$('family-import-text').value||'').trim();
+  if(!raw){ setFamilyImportMsg('请先选择 JSON 文件或粘贴 JSON 内容', false); return; }
+  var parsed;
+  try{ parsed=JSON.parse(raw); }catch(e){ setFamilyImportMsg('JSON 解析失败：'+e.message, false); return; }
+  var mode=($('family-import-mode')&&$('family-import-mode').value)||'merge';
+  var b=this; b.disabled=true; setFamilyImportMsg('正在校验并导入…', true);
+  try{
+    var body=Array.isArray(parsed)?{records:parsed,mode:mode}:Object.assign({},parsed,{mode:mode});
+    var res=await postWithStatus('/api/hosted/family/import', body);
+    if(res.status>=400 || (res.data&&res.data.error)) throw new Error((res.data&&res.data.error)||'导入失败');
+    var d=res.data||{};
+    setFamilyImportMsg('导入完成：共 '+(d.total||0)+' 条，新增 '+(d.added||0)+'，更新 '+(d.updated||0)+'，跳过 '+(d.skipped||0)+'。', true);
+    if($('family-import-text')) $('family-import-text').value='';
+    if($('family-import-file')) $('family-import-file').value='';
+    await Promise.all([familyRefresh(), loadAccounts(), hostedRefresh(true)]);
+  }catch(e){
+    setFamilyImportMsg(e.message||'导入失败', false);
+  }finally{ b.disabled=false; }
+});
+on('family-list','click',async function(e){
+  var b=e.target.closest('button[data-fact]'); if(!b) return;
+  var act=b.getAttribute('data-fact'), acct=b.getAttribute('data-acct')||'', cli=b.getAttribute('data-cli')||'';
+  setFamilyMsg('',true);
+  var qs='?accountId='+encodeURIComponent(acct)+'&clientId='+encodeURIComponent(cli);
+  if(act==='detail'){ openFamilyDetail(acct, cli, false); return; }
+  if(act==='copy'){
+    try{
+      var r=await get('/api/hosted/shadowrocket'+qs);
+      if(r.error) throw new Error(r.error);
+      await navigator.clipboard.writeText(r.httpsProxyUrl);
+      setFamilyMsg('HTTPS URL 已复制（账号 '+acct+'）。', true);
+    }catch(err){ setFamilyMsg(err.message||'复制失败', false); }
+    return;
+  }
+  if(act==='clash'||act==='flclash'){
+    location.href='/api/hosted/clash.yaml?client='+encodeURIComponent(act)+'&accountId='+encodeURIComponent(acct)+'&clientId='+encodeURIComponent(cli);
+    return;
+  }
+  if(act==='push-sr'){
+    b.disabled=true;
+    try{
+      var pr=await postWithStatus('/api/hosted/push-shadowrocket'+qs, {});
+      if(pr.status<400 && pr.data && pr.data.ok) setFamilyMsg('已推送到 Shadowrocket，请在客户端确认。', true);
+      else setFamilyMsg((pr.data&&pr.data.error)||'导入 Shadowrocket 失败', false);
+    }catch(err){ setFamilyMsg(err.message||'导入失败', false); }
+    finally{ b.disabled=false; }
+    return;
+  }
+  if(act==='remove-remote'||act==='remove-local'){
+    var isLocal=act==='remove-local';
+    var warn=isLocal
+      ? '仅从本机记录中移除该家庭 IP（不会删除 URnetwork 远端代理）。继续？'
+      : '将淘汰并删除该未保留的测试代理（含远端释放）。此操作不可撤销，继续？';
+    if(!confirm(warn)) return;
+    try{
+      var rr=await post('/api/hosted/remove', {accountId:acct, clientId:cli, localOnly:isLocal});
+      if(rr.error) throw new Error(rr.error);
+      if(familySelected && familySelected.accountId===acct && familySelected.clientId===cli) closeFamilyDetail();
+      await Promise.all([familyRefresh(), loadAccounts(), hostedRefresh(true), huntRefresh()]);
+      setFamilyMsg(isLocal?'已移除本地记录。':'测试代理已淘汰并删除。', true);
+    }catch(err){ setFamilyMsg(err.message||'操作失败', false); }
   }
 });
 

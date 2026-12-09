@@ -226,30 +226,55 @@ type AccountStore struct {
 	Accounts        []Account        `json:"accounts"`
 }
 
+// AccountHostedSummary 为账号列表附带的住宅 IP 脱敏摘要：绝不包含 httpsProxyUrl 原文。
+type AccountHostedSummary struct {
+	HasProxy        bool       `json:"hasProxy"`
+	ProxyCount      int        `json:"proxyCount,omitempty"`
+	Owned           bool       `json:"owned"`
+	Kept            bool       `json:"kept"`
+	ClientID        string     `json:"clientId,omitempty"`
+	ProxyID         string     `json:"proxyId,omitempty"`
+	ProviderID      string     `json:"providerId,omitempty"`
+	Country         string     `json:"country,omitempty"`
+	ExitIP          string     `json:"exitIp,omitempty"`
+	ExitCountryCode string     `json:"exitCountryCode,omitempty"`
+	City            string     `json:"city,omitempty"`
+	ISP             string     `json:"isp,omitempty"`
+	ChecksCount     int        `json:"checksCount"`
+	PassedChecks    int        `json:"passedChecks"`
+	AvgLatencyMS    int64      `json:"avgLatencyMs,omitempty"`
+	Ping0Score      *int       `json:"ping0Score,omitempty"`
+	Ping0Shared     *int       `json:"ping0Shared,omitempty"`
+	ScamScore       *int       `json:"scamScore,omitempty"`
+	ScamFlags       string     `json:"scamFlags,omitempty"`
+	CreatedAt       *time.Time `json:"createdAt,omitempty"`
+}
+
 // AccountSummary 为 HTTP API 返回的严格脱敏 DTO：绝不包含完整 JWT、明文密码或 httpsProxyUrl。
 type AccountSummary struct {
-	ID                  string     `json:"id"`
-	Alias               string     `json:"alias"`
-	Active              bool       `json:"active"`
-	Enabled             bool       `json:"enabled"`
-	Priority            int        `json:"priority"`
-	NetworkID           string     `json:"networkId,omitempty"`
-	NetworkName         string     `json:"networkName,omitempty"`
-	UserID              string     `json:"userId,omitempty"`
-	Source              string     `json:"source,omitempty"`
-	Status              string     `json:"status"`
-	CooldownUntil       *time.Time `json:"cooldownUntil,omitempty"`
-	ConsecutiveFailures int        `json:"consecutiveFailures"`
-	LastErrorCode       string     `json:"lastErrorCode,omitempty"`
-	LastError           string     `json:"lastError,omitempty"`
-	LastCheckedAt       *time.Time `json:"lastCheckedAt,omitempty"`
-	LastUsedAt          *time.Time `json:"lastUsedAt,omitempty"`
-	ExpiresAt           string     `json:"expiresAt,omitempty"`
-	DaysLeft            int        `json:"daysLeft"`
-	Expired             bool       `json:"expired"`
-	Finger              string     `json:"finger,omitempty"`
-	HasCred             bool       `json:"hasCred"`
-	UserAuth            string     `json:"userAuth,omitempty"`
+	ID                  string                `json:"id"`
+	Alias               string                `json:"alias"`
+	Active              bool                  `json:"active"`
+	Enabled             bool                  `json:"enabled"`
+	Priority            int                   `json:"priority"`
+	NetworkID           string                `json:"networkId,omitempty"`
+	NetworkName         string                `json:"networkName,omitempty"`
+	UserID              string                `json:"userId,omitempty"`
+	Source              string                `json:"source,omitempty"`
+	Status              string                `json:"status"`
+	CooldownUntil       *time.Time            `json:"cooldownUntil,omitempty"`
+	ConsecutiveFailures int                   `json:"consecutiveFailures"`
+	LastErrorCode       string                `json:"lastErrorCode,omitempty"`
+	LastError           string                `json:"lastError,omitempty"`
+	LastCheckedAt       *time.Time            `json:"lastCheckedAt,omitempty"`
+	LastUsedAt          *time.Time            `json:"lastUsedAt,omitempty"`
+	ExpiresAt           string                `json:"expiresAt,omitempty"`
+	DaysLeft            int                   `json:"daysLeft"`
+	Expired             bool                  `json:"expired"`
+	Finger              string                `json:"finger,omitempty"`
+	HasCred             bool                  `json:"hasCred"`
+	UserAuth            string                `json:"userAuth,omitempty"`
+	Hosted              *AccountHostedSummary `json:"hosted,omitempty"`
 }
 
 func defaultAutoSwitchPolicy() AutoSwitchPolicy {
@@ -750,6 +775,41 @@ func probeDirectURNetAPI() error {
 
 // ---------- 账号 CRUD 与校验 ----------
 
+func buildAccountHostedSummary(st hostedAccountState) *AccountHostedSummary {
+	all := allHostedProxies(st)
+	if len(all) == 0 {
+		return nil
+	}
+	p := all[0]
+	passed, exitIP, _, exitCC, city, _, isp, avgLat := summarizeHostedProxyChecks(p)
+	out := &AccountHostedSummary{
+		HasProxy:        true,
+		ProxyCount:      len(all),
+		Owned:           p.Owned,
+		Kept:            p.Kept,
+		ClientID:        p.ClientID,
+		ProxyID:         p.ProxyID,
+		ProviderID:      p.ProviderID,
+		Country:         p.Country,
+		ExitIP:          exitIP,
+		ExitCountryCode: exitCC,
+		City:            city,
+		ISP:             isp,
+		ChecksCount:     len(p.Checks),
+		PassedChecks:    passed,
+		AvgLatencyMS:    avgLat,
+		Ping0Score:      cloneIntPtr(p.Ping0Score),
+		Ping0Shared:     cloneIntPtr(p.Ping0Shared),
+		ScamScore:       cloneIntPtr(p.ScamScore),
+		ScamFlags:       p.ScamFlags,
+	}
+	if !p.CreatedAt.IsZero() {
+		t := p.CreatedAt
+		out.CreatedAt = &t
+	}
+	return out
+}
+
 func (s *Server) listAccountSummaries() (string, AutoSwitchPolicy, []AccountSummary) {
 	c := loadConf()
 	if migrateAccountsLocked(&c) {
@@ -757,7 +817,9 @@ func (s *Server) listAccountSummaries() (string, AutoSwitchPolicy, []AccountSumm
 	}
 	out := make([]AccountSummary, 0, len(c.Accounts))
 	for _, a := range c.Accounts {
-		out = append(out, buildAccountSummary(a, c.ActiveAccountID))
+		sum := buildAccountSummary(a, c.ActiveAccountID)
+		sum.Hosted = buildAccountHostedSummary(getHostedAccountState(c, a.ID))
+		out = append(out, sum)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Priority != out[j].Priority {

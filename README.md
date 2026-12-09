@@ -186,7 +186,7 @@ urnetd token                 # 看还剩几天
 - 当前免费层每天 30 GiB、最多 1 条活跃托管代理、每分钟最多新建 5 条；HTTPS 可用。SOCKS5、WireGuard 和平台强制住宅 `exit_class=residential` 是 UR Pro 功能。以 [官方价格页](https://ur.io/products) 和 [Hosted proxies 文档](https://ur.io/docs/hosted-proxies) 为准。
 - 闲置约 30 天的托管代理可能被自动回收；需要长期保留时应定期使用，并在账号面板确认状态。
 - 创建前服务会读取账号现有代理；已有任意代理时会停止，保护已存在的远程线路。测试代理只在本机配置文件中保存创建记录和 HTTPS 凭据；配置权限为 `0600`。清理按钮只会调用 `/network/remove-client` 删除本工具记录的 `client_id`。
-- 每轮检测 3 次出口 IP、HTTPS 网页访问和每次约 1 MiB 小文件下载；间隔至少 10 分钟后再做 3 次。成功仅表示这 6 次观察中出口、国家和请求可用性满足本地规则。
+- 每轮检测 3 次出口 IP、HTTPS 网页访问和每次约 1 MiB 小文件下载；间隔至少 3 分钟后再做 3 次。成功仅表示这 6 次观察中出口、国家和请求可用性满足本地规则。
 - Ping0 和 Scamalytics 页面需人工查看并填写结果；查询失败或空结果不算通过。保留门槛默认要求 Ping0/Scamalytics 分数均不高于 10、Ping0 共享人数估算不高于 10、住宅标记为真且 proxy/VPN/Tor/hosting/blacklist 均未标记。
 - 通过后 Shadowrocket 使用接口返回的完整 `https_proxy_url` 手动新增 HTTPS Proxy；Clash 导出使用实际 URL 的主机名和端口，类型为 TLS HTTP 代理。导入不自动切换现有连接。
 - 托管 HTTPS URL 本身带有代理授权凭据，属于秘密。不要分享、截图或写入公开配置仓库。绑定 provider 不等于静态独享 IP；家宽离线或地址变化、风控数据库差异都会改变结果。
@@ -195,11 +195,11 @@ urnetd token                 # 看还剩几天
 
 ### 住宅出口半自动筛选（Auto Hunt）
 
-在「住宅出口」页提供受控的后台半自动筛选编排器，自动串联「抽样 → 创建代理 → 初测 3 次 → 不达标自动释放 → 等待 10 分钟复测 3 次」，并在全部通过后停在 **`awaiting_review`（待人工终审）**，绝不自动绕过人工 Ping0 / Scamalytics 核验与保留门槛：
+在「住宅出口」页提供受控的后台半自动筛选编排器，自动串联「抽样 → 创建代理 → 初测 3 次 → 不达标自动释放 → 等待 3 分钟复测 3 次」，并在全部通过后停在 **`awaiting_review`（待人工终审）**，绝不自动绕过人工 Ping0 / Scamalytics 核验与保留门槛：
 
 - **可配置参数**：目标两位国家代码 `country`、最大尝试候选数 `maxCandidates`（默认 20，上限 50）、可选单次延迟上限 `maxLatencyMs`（ms，`0` 表示不限）、最小下载字节数 `minDownloadBytes`（默认 1 MiB）以及多账号空闲轮询开关 `multiAccount`。
 - **保护现有线路**：创建前检查远程 `/network/proxies`；单账号模式若账号已有托管代理则直接中止并保留原线路；开启 `multiAccount` 后仅使用池中「已启用、健康且空闲（`activeCount == 0`）」账号的 token 与 `HostedByAccount[acctID]` 状态，遇到已有代理或 1 分钟 5 次创建限频时自动跳过/切换其他空闲账号，**绝不切换全局 SOCKS5 主账号**。
-- **自动淘汰与限频冷却**：初测或 10 分钟复测中任一次出现错误、IP 漂移、国家代码不一致、下载不完整或超过延迟上限，自动调用 `/network/remove-client` 释放临时代理并将 `client_id` 累积加入 `exclude_client_ids`；所有可用账号均命中 1 分钟限频时进入 `rate_limited_wait` 倒计时等待；手动停止筛选时若仍处于未终审的试测阶段，自动清理本轮创建的临时代理（已进入 `awaiting_review` 的候选则保留供人工决定删留）。
+- **自动淘汰与限频冷却**：初测或 3 分钟复测中任一次出现错误、IP 漂移、国家代码不一致、下载不完整或超过延迟上限，自动调用 `/network/remove-client` 释放临时代理并将 `client_id` 累积加入 `exclude_client_ids`；所有可用账号均命中 1 分钟限频时进入 `rate_limited_wait` 倒计时等待；手动停止筛选时若仍处于未终审的试测阶段，自动清理本轮创建的临时代理（已进入 `awaiting_review` 的候选则保留供人工决定删留）。
 - **人工终审闭环**：进入 `awaiting_review` 后面板高亮展示候选 IP、地区、ASN/ISP、6 次测速摘要、所属账号与 Ping0 / Scamalytics 核查链接，支持针对命中账号直接提交人工打分、`通过并保留`（`/api/hosted/keep`）或 `淘汰并删除`（`/api/hosted/remove`）。
 
 ## 多账号管理与手动/自动切换
