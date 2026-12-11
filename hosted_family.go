@@ -667,3 +667,418 @@ func (s *Server) handleHostedFamilyImport(w http.ResponseWriter, r *http.Request
 	}
 	writeHostedJSON(w, http.StatusOK, out)
 }
+
+type hostedFamilyClashOptions struct {
+	Client       string
+	Scope        string // "kept" (默认) 或 "all"
+	AccountID    string
+	Query        string
+	IncludeLocal bool
+	LocalHost    string
+}
+
+type hostedFamilyClashResult struct {
+	YAML     string
+	Filename string
+	Count    int
+	Scope    string
+}
+
+type hostedFamilyClashError struct {
+	Status int
+	Err    error
+}
+
+func (e *hostedFamilyClashError) Error() string {
+	return e.Err.Error()
+}
+
+func countryFlagEmoji(cc string) string {
+	cc = strings.ToUpper(strings.TrimSpace(cc))
+	if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
+		return ""
+	}
+	return string(rune(0x1F1E6+int(cc[0]-'A'))) + string(rune(0x1F1E6+int(cc[1]-'A')))
+}
+
+func sanitizeClashLabelPart(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func hostedFamilyClientTag(p hostedProxyState) string {
+	cid := sanitizeClashLabelPart(p.ClientID)
+	if cid != "" {
+		runes := []rune(cid)
+		if len(runes) <= 10 {
+			return cid
+		}
+		return string(runes[len(runes)-6:])
+	}
+	return hostedProxyDigest(p)[:6]
+}
+
+func reserveUniqueClashName(base string, altSuffix string, used map[string]bool) string {
+	name := base
+	if used[name] {
+		if altSuffix != "" && !used[base+" · "+altSuffix] {
+			name = base + " · " + altSuffix
+		} else {
+			for n := 2; ; n++ {
+				cand := fmt.Sprintf("%s #%d", base, n)
+				if !used[cand] {
+					name = cand
+					break
+				}
+			}
+		}
+	}
+	used[name] = true
+	return name
+}
+
+func hostedFamilyNodeName(alias, country, city, exitIP string, p hostedProxyState, used map[string]bool) string {
+	cc := strings.ToUpper(sanitizeClashLabelPart(country))
+	flag := countryFlagEmoji(cc)
+	countryPart := "NODE"
+	switch {
+	case flag != "" && cc != "":
+		countryPart = flag + " " + cc
+	case cc != "":
+		countryPart = cc
+	}
+
+	parts := []string{countryPart}
+	if al := sanitizeClashLabelPart(alias); al != "" {
+		parts = append(parts, al)
+	}
+	if c := sanitizeClashLabelPart(city); c != "" {
+		parts = append(parts, c)
+	}
+	if ip := sanitizeClashLabelPart(exitIP); ip != "" {
+		parts = append(parts, ip)
+	}
+	if tag := hostedFamilyClientTag(p); tag != "" {
+		parts = append(parts, tag)
+	}
+
+	base := strings.Join(parts, " · ")
+	return reserveUniqueClashName(base, hostedProxyDigest(p)[:6], used)
+}
+
+func hostedFamilyMatchesQuery(q string, fields ...string) bool {
+	if q == "" {
+		return true
+	}
+	for _, f := range fields {
+		if f != "" && strings.Contains(strings.ToLower(f), q) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) buildHostedFamilyClashConfig(opts hostedFamilyClashOptions) (hostedFamilyClashResult, error) {
+	scope := strings.ToLower(strings.TrimSpace(opts.Scope))
+	if scope == "" {
+		scope = "kept"
+	}
+	if scope != "kept" && scope != "all" {
+		return hostedFamilyClashResult{}, &hostedFamilyClashError{
+			Status: http.StatusBadRequest,
+			Err:    errors.New("scope 参数只能是 kept 或 all"),
+		}
+	}
+
+	c := loadConf()
+	if migrateAccountsLocked(&c) {
+		_ = saveConf(c)
+	}
+	filterAcctID := strings.TrimSpace(opts.AccountID)
+	searchQ := strings.ToLower(strings.TrimSpace(opts.Query))
+
+	order, acctMap := orderedHostedAccounts(c)
+	usedNames := map[string]bool{
+		"Proxy":  true,
+		"自动测速":   true,
+		"故障转移":   true,
+		"DIRECT": true,
+		"REJECT": true,
+	}
+
+	type clashNode struct {
+		name      string
+		entryYAML string
+	}
+	nodes := make([]clashNode, 0)
+	matchedCount := 0
+
+	for _, acctID := range order {
+		if filterAcctID != "" && acctID != filterAcctID {
+			continue
+		}
+		st := getHostedAccountState(c, acctID)
+		proxies := allHostedProxies(st)
+		if len(proxies) == 0 {
+			continue
+		}
+		acct := acctMap[acctID]
+		for _, p := range proxies {
+			if scope == "kept" && !p.Kept {
+				continue
+			}
+			alias := strings.TrimSpace(acct.Alias)
+			if alias == "" {
+				alias = strings.TrimSpace(p.AccountAlias)
+			}
+			if alias == "" {
+				if acctID == "default" {
+					alias = "默认账号"
+				} else {
+					alias = acctID
+				}
+			}
+			netName := strings.TrimSpace(acct.NetworkName)
+			if netName == "" {
+				netName = strings.TrimSpace(p.NetworkName)
+			}
+			_, exitIP, exitCountry, exitCC, city, _, isp, _ := summarizeHostedProxyChecks(p)
+			country := strings.ToUpper(strings.TrimSpace(p.Country))
+			if country == "" {
+				country = strings.ToUpper(strings.TrimSpace(exitCC))
+			}
+
+			if !hostedFamilyMatchesQuery(searchQ,
+				alias, acctID, acct.UserAuth, maskUserAuth(acct.UserAuth),
+				acct.NetworkID, netName, acct.UserID,
+				country, exitIP, exitCountry, city, isp, p.ClientID, p.ProxyID,
+			) {
+				continue
+			}
+
+			matchedCount++
+			nodeName := hostedFamilyNodeName(alias, country, city, exitIP, p, usedNames)
+			entryYAML, err := hostedProxyEntryYAML(nodeName, p)
+			if err != nil {
+				// 跳过无效 URL 记录，避免在错误日志中暴露明文凭据
+				continue
+			}
+			nodes = append(nodes, clashNode{name: nodeName, entryYAML: entryYAML})
+		}
+	}
+
+	if len(nodes) == 0 {
+		var msg string
+		switch {
+		case matchedCount > 0:
+			msg = "符合条件的家庭 IP 缺少有效的 HTTPS 代理地址，无法导出配置"
+		case filterAcctID != "" || searchQ != "":
+			if scope == "kept" {
+				msg = "当前筛选条件下没有可导出的已保留家庭 IP"
+			} else {
+				msg = "当前筛选条件下没有可导出的家庭 IP 记录"
+			}
+		default:
+			if scope == "kept" {
+				msg = "暂无可导出的已保留家庭 IP，请先完成测速并保留至少 1 条记录"
+			} else {
+				msg = "暂无可导出的家庭 IP 记录"
+			}
+		}
+		return hostedFamilyClashResult{}, &hostedFamilyClashError{
+			Status: http.StatusConflict,
+			Err:    errors.New(msg),
+		}
+	}
+
+	localNodeName := ""
+	localEntryYAML := ""
+	if opts.IncludeLocal {
+		s.mu.Lock()
+		localCountry := s.country
+		s.mu.Unlock()
+		if localCountry == "" {
+			localCountry = loadCountry()
+		}
+		if localCountry == "" {
+			localCountry = "node"
+		}
+		localBase := "URnetwork-" + localCountry + "-本地SOCKS5"
+		localNodeName = reserveUniqueClashName(localBase, "local", usedNames)
+		localEntryYAML = s.localSocksNodeYAML(nodeHostFrom(opts.LocalHost), localNodeName)
+	}
+
+	var proxiesBuf strings.Builder
+	for _, n := range nodes {
+		proxiesBuf.WriteString(n.entryYAML)
+	}
+	if localNodeName != "" {
+		proxiesBuf.WriteString(localEntryYAML)
+	}
+
+	var groupsBuf strings.Builder
+	groupsBuf.WriteString("  - name: Proxy\n")
+	groupsBuf.WriteString("    type: select\n")
+	groupsBuf.WriteString("    proxies:\n")
+	groupsBuf.WriteString("      - " + yamlQuote("自动测速") + "\n")
+	groupsBuf.WriteString("      - " + yamlQuote("故障转移") + "\n")
+	for _, n := range nodes {
+		groupsBuf.WriteString("      - " + yamlQuote(n.name) + "\n")
+	}
+	if localNodeName != "" {
+		groupsBuf.WriteString("      - " + yamlQuote(localNodeName) + "\n")
+	}
+	groupsBuf.WriteString("      - DIRECT\n")
+	groupsBuf.WriteString("      - REJECT\n")
+
+	groupsBuf.WriteString("  - name: " + yamlQuote("自动测速") + "\n")
+	groupsBuf.WriteString("    type: url-test\n")
+	groupsBuf.WriteString("    url: \"https://www.gstatic.com/generate_204\"\n")
+	groupsBuf.WriteString("    interval: 300\n")
+	groupsBuf.WriteString("    tolerance: 50\n")
+	groupsBuf.WriteString("    proxies:\n")
+	for _, n := range nodes {
+		groupsBuf.WriteString("      - " + yamlQuote(n.name) + "\n")
+	}
+
+	groupsBuf.WriteString("  - name: " + yamlQuote("故障转移") + "\n")
+	groupsBuf.WriteString("    type: fallback\n")
+	groupsBuf.WriteString("    url: \"https://www.gstatic.com/generate_204\"\n")
+	groupsBuf.WriteString("    interval: 300\n")
+	groupsBuf.WriteString("    proxies:\n")
+	for _, n := range nodes {
+		groupsBuf.WriteString("      - " + yamlQuote(n.name) + "\n")
+	}
+
+	subtitle := fmt.Sprintf("由 urnetd 生成 — 家庭 IP 汇总（%d 个住宅节点）+ Shadowrocket 黑名单与去广告规则适配", len(nodes))
+	yamlCfg := renderMihomoConfigWithGroups(opts.Client, subtitle, proxiesBuf.String(), groupsBuf.String())
+	filename := "URnetwork-family.yaml"
+	if scope == "all" {
+		filename = "URnetwork-family-all.yaml"
+	}
+	return hostedFamilyClashResult{
+		YAML:     yamlCfg,
+		Filename: filename,
+		Count:    len(nodes),
+		Scope:    scope,
+	}, nil
+}
+
+func hostedFamilyClashOptsFromRequest(r *http.Request) hostedFamilyClashOptions {
+	q := r.URL.Query()
+	return hostedFamilyClashOptions{
+		Client:       q.Get("client"),
+		Scope:        q.Get("scope"),
+		AccountID:    q.Get("accountId"),
+		Query:        q.Get("q"),
+		IncludeLocal: parseBoolQuery(r, "includeLocal") || parseBoolQuery(r, "include_local"),
+		LocalHost:    q.Get("host"),
+	}
+}
+
+func (s *Server) serveHostedFamilyClash(w http.ResponseWriter, r *http.Request) {
+	res, err := s.buildHostedFamilyClashConfig(hostedFamilyClashOptsFromRequest(r))
+	if err != nil {
+		var clashErr *hostedFamilyClashError
+		if errors.As(err, &clashErr) {
+			writeHostedJSON(w, clashErr.Status, map[string]string{"error": clashErr.Error()})
+			return
+		}
+		writeHostedJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+res.Filename+"\"")
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.WriteString(w, res.YAML)
+}
+
+func (s *Server) handleHostedFamilyClash(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeHostedJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	s.serveHostedFamilyClash(w, r)
+}
+
+func (s *Server) handleHostedFamilySub(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeHostedJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	tok := strings.TrimPrefix(r.URL.Path, "/sub/hosted/family/")
+	tok = strings.TrimSuffix(tok, ".yaml")
+	if !checkSubToken(tok) {
+		http.Error(w, "token 不对", http.StatusForbidden)
+		return
+	}
+	s.serveHostedFamilyClash(w, r)
+}
+
+func (s *Server) pushHostedFamilySub(w http.ResponseWriter, r *http.Request, scheme, client, clientName string) {
+	if r.Method != http.MethodPost {
+		writeHostedJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	opts := hostedFamilyClashOptsFromRequest(r)
+	opts.Client = client
+	res, err := s.buildHostedFamilyClashConfig(opts)
+	if err != nil {
+		var clashErr *hostedFamilyClashError
+		if errors.As(err, &clashErr) {
+			writeHostedJSON(w, clashErr.Status, map[string]string{"error": clashErr.Error()})
+			return
+		}
+		writeHostedJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	params := url.Values{}
+	params.Set("client", client)
+	if res.Scope != "" && res.Scope != "kept" {
+		params.Set("scope", res.Scope)
+	}
+	if acctID := strings.TrimSpace(opts.AccountID); acctID != "" {
+		params.Set("accountId", acctID)
+	}
+	if searchQ := strings.TrimSpace(opts.Query); searchQ != "" {
+		params.Set("q", searchQ)
+	}
+	if opts.IncludeLocal {
+		params.Set("includeLocal", "1")
+		if h := strings.TrimSpace(opts.LocalHost); h != "" {
+			params.Set("host", h)
+		}
+	}
+
+	subURL := "http://127.0.0.1:" + listenPort() + "/sub/hosted/family/" + subToken() + ".yaml?" + params.Encode()
+	subName := "URnetwork-Family"
+	if res.Scope == "all" {
+		subName = "URnetwork-Family-All"
+	}
+	if !supportsAppImportFn() {
+		link := scheme + "://install-config?url=" + url.QueryEscape(subURL) + "&name=" + url.QueryEscape(subName)
+		writeHostedJSON(w, http.StatusNotImplemented, map[string]any{
+			"error":  "当前系统没有可直接导入的代理客户端，请下载配置文件或复制订阅地址",
+			"subUrl": subURL,
+			"link":   link,
+			"count":  res.Count,
+		})
+		return
+	}
+	s.pushInstallConfig(w, scheme, subURL, subName, clientName, fmt.Sprintf("%d 个家庭 IP 节点", res.Count))
+}
+
+func (s *Server) handleHostedFamilyPushClash(w http.ResponseWriter, r *http.Request) {
+	s.pushHostedFamilySub(w, r, "clash", "clash", "Clash Verge")
+}
+
+func (s *Server) handleHostedFamilyPushFlClash(w http.ResponseWriter, r *http.Request) {
+	s.pushHostedFamilySub(w, r, "flclash", "flclash", "FlClash")
+}

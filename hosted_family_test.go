@@ -37,10 +37,14 @@ func buildFamilyTestMux(s *Server) http.Handler {
 	mux.HandleFunc("/api/hosted/push-shadowrocket", s.authWrap(s.handleHostedPushShadowrocket))
 	mux.HandleFunc("/api/hosted/push-clash", s.authWrap(s.handleHostedPushClash))
 	mux.HandleFunc("/api/hosted/push-flclash", s.authWrap(s.handleHostedPushFlClash))
+	mux.HandleFunc("/sub/hosted/family/", s.handleHostedFamilySub)
 	mux.HandleFunc("/sub/hosted/", s.handleHostedSub)
 	mux.HandleFunc("/api/hosted/family", s.authWrap(s.handleHostedFamily))
 	mux.HandleFunc("/api/hosted/family/export", s.authWrap(s.handleHostedFamilyExport))
 	mux.HandleFunc("/api/hosted/family/import", s.authWrap(s.handleHostedFamilyImport))
+	mux.HandleFunc("/api/hosted/family/clash.yaml", s.authWrap(s.handleHostedFamilyClash))
+	mux.HandleFunc("/api/hosted/family/push-clash", s.authWrap(s.handleHostedFamilyPushClash))
+	mux.HandleFunc("/api/hosted/family/push-flclash", s.authWrap(s.handleHostedFamilyPushFlClash))
 	mux.HandleFunc("/", s.authWrap(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(page))
@@ -617,6 +621,14 @@ func TestHostedFamilyExportImportMergeAndMultiProxy(t *testing.T) {
 		`/api/hosted/remote`,
 		`/api/hosted/family/export`,
 		`/api/hosted/family/import`,
+		`/api/hosted/family/clash.yaml`,
+		`/api/hosted/family/push-clash`,
+		`/api/hosted/family/push-flclash`,
+		`id="family-clash-bar"`,
+		`id="family-clash-dl"`,
+		`id="family-flclash-dl"`,
+		`id="family-push-clash"`,
+		`id="family-push-flclash"`,
 	} {
 		if !strings.Contains(pageStr, needle) {
 			t.Fatalf("UI page missing %q", needle)
@@ -898,5 +910,360 @@ func TestForceRemoveKeptAndRemoteOnlyAnd401Proxies(t *testing.T) {
 	}
 	if len(removedIDs) < 2 || removedIDs[len(removedIDs)-1] != "cli-kept-2" {
 		t.Fatalf("expected /network/remove-client called for cli-kept-2, got %v", removedIDs)
+	}
+}
+
+func TestHostedFamilyClashSummaryAndPush(t *testing.T) {
+	_, s := setupTestEnv(t)
+	if err := setPassword("pass-fam-clash"); err != nil {
+		t.Fatal(err)
+	}
+	jwtA := makeTestJWT("net-fc-a", "FamilyNetA", "ufc-a", "", 20*24*time.Hour)
+	jwtB := makeTestJWT("net-fc-b", "FamilyNetB", "ufc-b", "", 20*24*time.Hour)
+	a, err := s.addOrUpdateAccount("token", jwtA, "", "", "Alpha", 1, true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.addOrUpdateAccount("token", jwtB, "", "", "Beta", 2, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origOpen := openURLFn
+	origSupport := supportsAppImportFn
+	t.Cleanup(func() {
+		openURLFn = origOpen
+		supportsAppImportFn = origSupport
+	})
+	var opened []string
+	openURLFn = func(u string) error {
+		opened = append(opened, u)
+		return nil
+	}
+	supportsAppImportFn = func() bool { return true }
+
+	srv := httptest.NewServer(buildFamilyTestMux(s))
+	defer srv.Close()
+
+	// 1. Unauthenticated /api/hosted/family/* -> 401; bad /sub/hosted/family token -> 403
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/hosted/family/clash.yaml"},
+		{http.MethodPost, "/api/hosted/family/push-clash"},
+		{http.MethodPost, "/api/hosted/family/push-flclash"},
+	} {
+		var resp *http.Response
+		if tc.method == http.MethodPost {
+			resp, err = http.Post(srv.URL+tc.path, "application/json", strings.NewReader("{}"))
+		} else {
+			resp, err = http.Get(srv.URL + tc.path)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthenticated %s %s, got %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+	badSub, err := http.Get(srv.URL + "/sub/hosted/family/bad-token.yaml?client=clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSub.Body.Close()
+	if badSub.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for invalid /sub/hosted/family token, got %d", badSub.StatusCode)
+	}
+
+	// Authenticate
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	lr, err := client.Post(srv.URL+"/api/login", "application/json", strings.NewReader(`{"password":"pass-fam-clash"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lr.Body.Close()
+
+	// 2. Only unkept record present -> default kept export returns 409 (no empty proxy-groups)
+	if err := updateConf(func(c *savedConf) error {
+		setHostedAccountState(c, a.ID, hostedAccountState{
+			Proxy: hostedProxyState{
+				Owned:      true,
+				Kept:       false,
+				ProviderID: "prov-unkept",
+				ClientID:   "cli-unkept-1",
+				Country:    "US",
+				HTTPSURL:   "https://u_unkept:pw_unkept@198.51.100.99:7143",
+				Checks:     []hostedCheck{{IP: "198.51.100.99", CountryCode: "US", City: "Austin", HTTPSStatus: 200, DownloadBytes: 1 << 20}},
+			},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tok := subToken()
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/hosted/family/clash.yaml?client=clash"},
+		{http.MethodGet, "/sub/hosted/family/" + tok + ".yaml?client=flclash"},
+		{http.MethodPost, "/api/hosted/family/push-clash"},
+		{http.MethodPost, "/api/hosted/family/push-flclash"},
+	} {
+		var r *http.Response
+		if tc.method == http.MethodPost {
+			r, err = client.Post(srv.URL+tc.path, "application/json", strings.NewReader("{}"))
+		} else {
+			r, err = client.Get(srv.URL + tc.path)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusConflict {
+			t.Fatalf("expected 409 when no kept records on %s, got %d: %s", tc.path, r.StatusCode, string(raw))
+		}
+	}
+
+	// Invalid scope -> 400
+	badScopeResp, err := client.Get(srv.URL + "/api/hosted/family/clash.yaml?scope=invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badScopeResp.Body.Close()
+	if badScopeResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid scope, got %d", badScopeResp.StatusCode)
+	}
+
+	// 3. Seed multi-account, multi-proxy, same-country/IP collision, plus an invalid-URL kept record
+	if err := updateConf(func(c *savedConf) error {
+		setHostedAccountState(c, a.ID, hostedAccountState{
+			Proxy: hostedProxyState{
+				Owned:      true,
+				Kept:       true,
+				ProviderID: "prov-a1",
+				ClientID:   "01a24f4f-1d88-7cfd-b3ac-2b0760c588bf",
+				Country:    "GB",
+				HTTPSURL:   "https://user_gb1:pass_gb1@203.0.113.10:7143?sni=edge.example.com",
+				Checks:     []hostedCheck{{IP: "198.51.100.10", CountryCode: "GB", City: "London", HTTPSStatus: 200, DownloadBytes: 1 << 20}},
+			},
+			Proxies: []hostedProxyState{
+				{
+					Owned:      false,
+					Kept:       false,
+					ProviderID: "prov-a2",
+					ClientID:   "cli-pending-2",
+					Country:    "JP",
+					HTTPSURL:   "https://user_jp_pend:pass_jp_pend@203.0.113.11:7143",
+					Checks:     []hostedCheck{{IP: "198.51.100.11", CountryCode: "JP", City: "Tokyo", HTTPSStatus: 200, DownloadBytes: 1 << 20}},
+				},
+				{
+					Owned:      false,
+					Kept:       true,
+					ProviderID: "prov-broken",
+					ClientID:   "cli-broken",
+					Country:    "DE",
+					HTTPSURL:   "http://secret_broken_user:secret_broken_pw@203.0.113.99:8080",
+				},
+				{
+					Owned:      false,
+					Kept:       true,
+					ProviderID: "prov-a3",
+					ClientID:   "01a24f4f-1d88-7cfd-b3ac-2b0761c588bf", // same alias, country, city, IP, and last 6 chars as prov-a1 -> tests collision fallback
+					Country:    "GB",
+					HTTPSURL:   "https://user_gb3:pass_gb3@203.0.113.13:7143",
+					Checks:     []hostedCheck{{IP: "198.51.100.10", CountryCode: "GB", City: "London", HTTPSStatus: 200, DownloadBytes: 1 << 20}},
+				},
+			},
+		})
+		setHostedAccountState(c, b.ID, hostedAccountState{
+			Proxy: hostedProxyState{
+				Owned:      true,
+				Kept:       true,
+				ProviderID: "prov-b1",
+				ClientID:   "01a254ca-027d-a2f3-01ad-b74ebfc588bf",
+				Country:    "GB",
+				HTTPSURL:   "https://user_gb2:pass_gb2@203.0.113.12:7161",
+				Checks:     []hostedCheck{{IP: "198.51.100.10", CountryCode: "GB", City: "London", HTTPSStatus: 200, DownloadBytes: 1 << 20}},
+			},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify both Clash Verge & FlClash downloads
+	for _, tc := range []struct {
+		endpoint   string
+		wantHeader string
+	}{
+		{"/api/hosted/family/clash.yaml?client=clash", "# Client: Clash Verge Rev"},
+		{"/api/hosted/family/clash.yaml?client=flclash", "# Client: FlClash"},
+		{"/sub/hosted/family/" + tok + ".yaml?client=clash", "# Client: Clash Verge Rev"},
+		{"/sub/hosted/family/" + tok + ".yaml?client=flclash", "# Client: FlClash"},
+	} {
+		var resp *http.Response
+		if strings.HasPrefix(tc.endpoint, "/api/") {
+			resp, err = client.Get(srv.URL + tc.endpoint)
+		} else {
+			resp, err = http.Get(srv.URL + tc.endpoint)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s expected 200, got %d: %s", tc.endpoint, resp.StatusCode, string(bodyBytes))
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != "text/yaml; charset=utf-8" {
+			t.Fatalf("%s unexpected Content-Type: %q", tc.endpoint, ct)
+		}
+		if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, `filename="URnetwork-family.yaml"`) {
+			t.Fatalf("%s unexpected Content-Disposition: %q", tc.endpoint, cd)
+		}
+		body := string(bodyBytes)
+		if !strings.HasPrefix(body, tc.wantHeader+"\n") {
+			t.Fatalf("%s missing header %q", tc.endpoint, tc.wantHeader)
+		}
+		for _, want := range []string{
+			"mixed-port: 7897",
+			"server: \"203.0.113.10\"",
+			"username: \"user_gb1\"",
+			"password: \"pass_gb1\"",
+			"sni: \"edge.example.com\"",
+			"server: \"203.0.113.12\"",
+			"username: \"user_gb2\"",
+			"password: \"pass_gb2\"",
+			"- name: Proxy",
+			"- name: \"自动测速\"",
+			"type: url-test",
+			"- name: \"故障转移\"",
+			"type: fallback",
+			"rule-providers:\n  apple-news:",
+			"- MATCH,DIRECT",
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("%s missing expected YAML snippet %q", tc.endpoint, want)
+			}
+		}
+		// Unkept JP proxy and invalid http:// proxy must NOT be included
+		if strings.Contains(body, "203.0.113.11") || strings.Contains(body, "secret_broken_pw") {
+			t.Fatalf("%s included unkept or invalid proxy", tc.endpoint)
+		}
+		// Verify proxy names are unique (3 GB nodes: a1, a3 colliding on Alpha+London+IP+c588bf, and b1 on Beta)
+		var proxyNames []string
+		seenNames := map[string]bool{}
+		for _, line := range strings.Split(body, "\n") {
+			if strings.HasPrefix(line, "  - name: ") && strings.Contains(line, "GB") {
+				n := strings.TrimPrefix(line, "  - name: ")
+				if seenNames[n] {
+					t.Fatalf("%s duplicate proxy name %q", tc.endpoint, n)
+				}
+				seenNames[n] = true
+				proxyNames = append(proxyNames, n)
+			}
+		}
+		if len(proxyNames) != 3 {
+			t.Fatalf("%s expected 3 distinct GB proxy names, got %v", tc.endpoint, proxyNames)
+		}
+	}
+
+	// 4. scope=all includes unkept valid proxy; q=Tokyo filters to it
+	allResp, err := client.Get(srv.URL + "/api/hosted/family/clash.yaml?client=clash&scope=all&q=Tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allBytes, _ := io.ReadAll(allResp.Body)
+	allResp.Body.Close()
+	if allResp.StatusCode != http.StatusOK || !strings.Contains(string(allBytes), "203.0.113.11") || strings.Contains(string(allBytes), "203.0.113.10") {
+		t.Fatalf("scope=all&q=Tokyo filter mismatch: %d", allResp.StatusCode)
+	}
+	if cd := allResp.Header.Get("Content-Disposition"); !strings.Contains(cd, `filename="URnetwork-family-all.yaml"`) {
+		t.Fatalf("unexpected filename for scope=all: %q", cd)
+	}
+
+	// 5. includeLocal=1 appends local SOCKS5 node into proxies & Proxy group only
+	localResp, err := client.Get(srv.URL + "/api/hosted/family/clash.yaml?client=clash&includeLocal=1&host=10.0.0.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	localBytes, _ := io.ReadAll(localResp.Body)
+	localResp.Body.Close()
+	if localResp.StatusCode != http.StatusOK || !strings.Contains(string(localBytes), "type: socks5\n    server: \"10.0.0.9\"") {
+		t.Fatalf("expected local socks5 node when includeLocal=1: %d", localResp.StatusCode)
+	}
+
+	// 6. Push Clash & FlClash (501 when unsupported, 200 + working subUrl when supported)
+	supportsAppImportFn = func() bool { return false }
+	rec501, err := client.Post(srv.URL+"/api/hosted/family/push-clash", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec501.Body.Close()
+	if rec501.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("expected 501 when supportsAppImport=false, got %d", rec501.StatusCode)
+	}
+
+	supportsAppImportFn = func() bool { return true }
+	for _, tc := range []struct {
+		ep         string
+		wantScheme string
+		wantClient string
+		wantHeader string
+	}{
+		{"/api/hosted/family/push-clash", "clash", "clash", "# Client: Clash Verge Rev"},
+		{"/api/hosted/family/push-flclash", "flclash", "flclash", "# Client: FlClash"},
+	} {
+		opened = nil
+		pResp, err := client.Post(srv.URL+tc.ep, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(pResp.Body).Decode(&payload); err != nil {
+			pResp.Body.Close()
+			t.Fatal(err)
+		}
+		pResp.Body.Close()
+		if pResp.StatusCode != http.StatusOK || payload["ok"] != true {
+			t.Fatalf("%s failed: %d %+v", tc.ep, pResp.StatusCode, payload)
+		}
+		subStr, _ := payload["subUrl"].(string)
+		subU, err := url.Parse(subStr)
+		if err != nil {
+			t.Fatalf("invalid subUrl %q: %v", subStr, err)
+		}
+		if !strings.HasPrefix(subU.Path, "/sub/hosted/family/") || subU.Query().Get("client") != tc.wantClient {
+			t.Fatalf("unexpected subUrl %q", subStr)
+		}
+		linkStr, _ := payload["link"].(string)
+		if !strings.HasPrefix(linkStr, tc.wantScheme+"://install-config?") || len(opened) != 1 || opened[0] != linkStr {
+			t.Fatalf("unexpected deep link %q / opened %v", linkStr, opened)
+		}
+
+		// Fetch without auth cookie (simulating Clash Verge / FlClash client)
+		subFetch, err := http.Get(srv.URL + subU.RequestURI())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subBody, _ := io.ReadAll(subFetch.Body)
+		subFetch.Body.Close()
+		if subFetch.StatusCode != http.StatusOK || !strings.HasPrefix(string(subBody), tc.wantHeader+"\n") || !strings.Contains(string(subBody), "203.0.113.10") || !strings.Contains(string(subBody), "203.0.113.12") {
+			t.Fatalf("subUrl fetch failed for %s: %d", tc.ep, subFetch.StatusCode)
+		}
+	}
+
+	// Verify server logs never contain plaintext proxy passwords
+	for _, line := range s.logs.Tail(200) {
+		for _, secret := range []string{"pass_gb1", "pass_gb2", "pass_jp_pend", "secret_broken_pw"} {
+			if strings.Contains(line, secret) {
+				t.Fatalf("server logs leaked proxy secret %q: %s", secret, line)
+			}
+		}
 	}
 }

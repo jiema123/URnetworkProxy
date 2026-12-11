@@ -1699,21 +1699,21 @@ func hostedClashFilename(p hostedProxyState) string {
 	return "URnetwork-hosted-" + country + ".yaml"
 }
 
-func hostedProxyYAML(p hostedProxyState) (string, string, error) {
+func hostedProxyEntryYAML(nodeName string, p hostedProxyState) (string, error) {
 	u, err := url.Parse(p.HTTPSURL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Port() == "" {
-		return "", "", errors.New("接口返回的 HTTPS 地址无法解析")
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.Port() == "" {
+		return "", errors.New("接口返回的 HTTPS 地址无法解析")
 	}
-	nodeName := hostedNodeName(p)
 	portStr := u.Port()
-	if _, err := strconv.Atoi(portStr); err != nil {
-		portStr = yamlQuote(portStr)
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", errors.New("接口返回的 HTTPS 端口无效")
 	}
 	var b strings.Builder
 	b.WriteString("  - name: " + yamlQuote(nodeName) + "\n")
 	b.WriteString("    type: http\n")
 	b.WriteString("    server: " + yamlQuote(u.Hostname()) + "\n")
-	b.WriteString("    port: " + portStr + "\n")
+	b.WriteString("    port: " + strconv.Itoa(portNum) + "\n")
 	if u.User != nil {
 		if user := u.User.Username(); user != "" {
 			b.WriteString("    username: " + yamlQuote(user) + "\n")
@@ -1722,8 +1722,20 @@ func hostedProxyYAML(p hostedProxyState) (string, string, error) {
 			b.WriteString("    password: " + yamlQuote(pw) + "\n")
 		}
 	}
+	if sni := strings.TrimSpace(u.Query().Get("sni")); sni != "" {
+		b.WriteString("    sni: " + yamlQuote(sni) + "\n")
+	}
 	b.WriteString("    tls: true\n")
-	return nodeName, b.String(), nil
+	return b.String(), nil
+}
+
+func hostedProxyYAML(p hostedProxyState) (string, string, error) {
+	nodeName := hostedNodeName(p)
+	entry, err := hostedProxyEntryYAML(nodeName, p)
+	if err != nil {
+		return "", "", err
+	}
+	return nodeName, entry, nil
 }
 
 func (s *Server) hostedClashYAML(p hostedProxyState, client string) (string, error) {
@@ -1794,6 +1806,10 @@ func (s *Server) handleHostedClash(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHostedSub(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/sub/hosted/family/") {
+		s.handleHostedFamilySub(w, r)
+		return
+	}
 	tok := strings.TrimPrefix(r.URL.Path, "/sub/hosted/")
 	tok = strings.TrimSuffix(tok, ".yaml")
 	if !checkSubToken(tok) {

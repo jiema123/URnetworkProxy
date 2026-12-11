@@ -126,7 +126,7 @@ func defaultBinPath() string {
 var authStateBroken string
 
 // appVersion 打在 release notes 和 banner 里，方便确认对方跑的是哪个版本
-const appVersion = "1.3.1"
+const appVersion = "1.3.2"
 
 var (
 	binPath    = env("URNET_BIN", defaultBinPath())
@@ -1620,11 +1620,11 @@ func mihomoClientHeader(client string) string {
 	}
 }
 
-// renderMihomoConfig 生成统一基础模板（头部注释 + Mihomo DNS/通用配置 + 节点 + Proxy 组 + 内置 7.6 万条规则）。
-func renderMihomoConfig(client, subtitle, nodeName, proxyEntryYAML string) string {
+// renderMihomoConfigWithGroups 生成统一基础模板（头部注释 + Mihomo DNS/通用配置 + 节点列表 + 策略组 + 内置 7.6 万条规则）。
+func renderMihomoConfigWithGroups(client, subtitle, proxyEntriesYAML, proxyGroupsYAML string) string {
 	rules, rulesErr := mihomoRulesFn()
 	var b strings.Builder
-	b.Grow(len(rules) + 1024)
+	b.Grow(len(rules) + len(proxyEntriesYAML) + len(proxyGroupsYAML) + 1024)
 	b.WriteString(mihomoClientHeader(client) + "\n")
 	if subtitle != "" {
 		if !strings.HasPrefix(subtitle, "#") {
@@ -1657,17 +1657,16 @@ func renderMihomoConfig(client, subtitle, nodeName, proxyEntryYAML string) strin
 	b.WriteString("    - 223.5.5.5\n")
 	b.WriteString("    - 119.29.29.29\n\n")
 	b.WriteString("proxies:\n")
-	b.WriteString(proxyEntryYAML)
-	if !strings.HasSuffix(proxyEntryYAML, "\n") {
+	b.WriteString(proxyEntriesYAML)
+	if !strings.HasSuffix(proxyEntriesYAML, "\n") {
 		b.WriteByte('\n')
 	}
 	b.WriteString("proxy-groups:\n")
-	b.WriteString("  - name: Proxy\n")
-	b.WriteString("    type: select\n")
-	b.WriteString("    proxies:\n")
-	b.WriteString("      - " + yamlQuote(nodeName) + "\n")
-	b.WriteString("      - DIRECT\n")
-	b.WriteString("      - REJECT\n\n")
+	b.WriteString(proxyGroupsYAML)
+	if !strings.HasSuffix(proxyGroupsYAML, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteByte('\n')
 	if rulesErr == nil && rules != "" {
 		b.WriteString(rules)
 		if !strings.HasSuffix(rules, "\n") {
@@ -1680,6 +1679,30 @@ func renderMihomoConfig(client, subtitle, nodeName, proxyEntryYAML string) strin
 	return b.String()
 }
 
+// renderMihomoConfig 生成统一基础模板（单节点便捷封装）。
+func renderMihomoConfig(client, subtitle, nodeName, proxyEntryYAML string) string {
+	var gb strings.Builder
+	gb.WriteString("  - name: Proxy\n")
+	gb.WriteString("    type: select\n")
+	gb.WriteString("    proxies:\n")
+	gb.WriteString("      - " + yamlQuote(nodeName) + "\n")
+	gb.WriteString("      - DIRECT\n")
+	gb.WriteString("      - REJECT\n")
+	return renderMihomoConfigWithGroups(client, subtitle, proxyEntryYAML, gb.String())
+}
+
+func (s *Server) localSocksNodeYAML(host, name string) string {
+	var pb strings.Builder
+	pb.WriteString("  - name: " + yamlQuote(name) + "\n")
+	pb.WriteString("    type: socks5\n")
+	pb.WriteString("    server: " + yamlQuote(host) + "\n")
+	pb.WriteString("    port: " + strconv.Itoa(proxyPort) + "\n")
+	pb.WriteString("    username: " + yamlQuote(socksUser) + "\n")
+	pb.WriteString("    password: " + yamlQuote(socksPassword()) + "\n")
+	pb.WriteString("    udp: true\n")
+	return pb.String()
+}
+
 // clashYAML 生成带本地 SOCKS5 节点与内置 Shadowrocket 黑名单/去广告规则的 Mihomo 配置。
 func (s *Server) clashYAML(host, client string) string {
 	s.mu.Lock()
@@ -1689,19 +1712,11 @@ func (s *Server) clashYAML(host, client string) string {
 		country = loadCountry()
 	}
 	name := "URnetwork-" + country
-	var pb strings.Builder
-	pb.WriteString("  - name: " + yamlQuote(name) + "\n")
-	pb.WriteString("    type: socks5\n")
-	pb.WriteString("    server: " + yamlQuote(host) + "\n")
-	pb.WriteString("    port: " + strconv.Itoa(proxyPort) + "\n")
-	pb.WriteString("    username: " + yamlQuote(socksUser) + "\n")
-	pb.WriteString("    password: " + yamlQuote(socksPassword()) + "\n")
-	pb.WriteString("    udp: true\n")
 	return renderMihomoConfig(
 		client,
 		"由 urnetd 生成 — 本地 SOCKS5 节点 + Shadowrocket 黑名单与去广告规则适配",
 		name,
-		pb.String(),
+		s.localSocksNodeYAML(host, name),
 	)
 }
 
@@ -2118,6 +2133,7 @@ func serve() {
 	mux.HandleFunc("/api/push-clash", s.authWrap(s.handlePushClash))
 	mux.HandleFunc("/api/push-flclash", s.authWrap(s.handlePushFlClash))
 	// 订阅地址用令牌鉴权，Clash 拉取时没有登录态
+	mux.HandleFunc("/sub/hosted/family/", s.handleHostedFamilySub)
 	mux.HandleFunc("/sub/hosted/", s.handleHostedSub)
 	mux.HandleFunc("/sub/", s.handleSub)
 	mux.HandleFunc("/api/logs", s.authWrap(s.handleLogs))
@@ -2152,6 +2168,9 @@ func serve() {
 	mux.HandleFunc("/api/hosted/family", s.authWrap(s.handleHostedFamily))
 	mux.HandleFunc("/api/hosted/family/export", s.authWrap(s.handleHostedFamilyExport))
 	mux.HandleFunc("/api/hosted/family/import", s.authWrap(s.handleHostedFamilyImport))
+	mux.HandleFunc("/api/hosted/family/clash.yaml", s.authWrap(s.handleHostedFamilyClash))
+	mux.HandleFunc("/api/hosted/family/push-clash", s.authWrap(s.handleHostedFamilyPushClash))
+	mux.HandleFunc("/api/hosted/family/push-flclash", s.authWrap(s.handleHostedFamilyPushFlClash))
 	mux.HandleFunc("/api/upgrade/status", s.authWrap(s.handleUpgradeStatus))
 	mux.HandleFunc("/api/upgrade/check", s.authWrap(s.handleUpgradeCheck))
 	mux.HandleFunc("/api/upgrade/policy", s.authWrap(s.handleUpgradePolicy))
@@ -2656,6 +2675,19 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
             <option value="pending">仅未保留/测试中</option>
           </select>
         </div>
+        <div id="family-clash-bar" style="margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#181a1f;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span style="font-size:12.5px;font-weight:600">汇总导出至 Clash</span>
+          <span class="chip ok" id="family-export-count-chip">可导出 0 个节点</span>
+          <label class="chk" style="font-size:12px" title="勾选后仅导出当前搜索关键词命中的节点"><input type="checkbox" id="family-export-match-filter"><span>仅按当前搜索词</span></label>
+          <label class="chk" style="font-size:12px" title="勾选后同时包含未保留的测试中节点（需已有有效 HTTPS 地址）"><input type="checkbox" id="family-export-include-pending"><span>包含未保留</span></label>
+          <div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn" id="family-clash-dl">下载汇总 Clash Verge 配置</button>
+            <button class="btn" id="family-flclash-dl">下载汇总 FlClash 配置</button>
+            <button class="btn p" id="family-push-clash">一键导入 Clash Verge</button>
+            <button class="btn p" id="family-push-flclash">一键导入 FlClash</button>
+          </div>
+        </div>
+        <div class="muted" id="family-clash-hint" style="margin-top:6px;font-size:12px;line-height:1.6"></div>
         <div class="err" id="family-msg"></div>
       </div>
 
@@ -4301,6 +4333,7 @@ function familyRenderList(){
     return hay.indexOf(q)>=0;
   });
   setText('family-list-count', items.length+' / '+all.length+' 条');
+  familyUpdateExportSummary();
   if(!all.length){
     setHTML('family-list','<div class="muted" style="padding:10px 0">暂无已生成的家庭 / 住宅 IP 记录，可在「住宅出口」筛选生成，或点击上方「导入 JSON」。</div>');
     return;
@@ -4436,6 +4469,122 @@ on('family-goto-hosted','click',function(){ showView('hosted'); });
 on('family-detail-close','click',closeFamilyDetail);
 on('family-q','input',familyRenderList);
 on('family-filter','change',familyRenderList);
+function familyExportContext(){
+  var all=(FAMILY&&FAMILY.items)||[];
+  var qEl=$('family-q'), fltEl=$('family-filter'), matchEl=$('family-export-match-filter'), pendEl=$('family-export-include-pending');
+  var rawQ=(qEl&&qEl.value||'').trim(), q=rawQ.toLowerCase();
+  var flt=(fltEl&&fltEl.value)||'all';
+  var matchFilter=!!(matchEl&&matchEl.checked);
+  var includePending=!!(pendEl&&pendEl.checked);
+  var scope=includePending?'all':'kept';
+  var items=all.filter(function(it){
+    if(!it.hasHttpsUrl) return false;
+    if(scope==='kept' && !it.kept) return false;
+    if(matchFilter && q){
+      var hay=[it.accountAlias,it.accountId,it.userAuth,it.userAuthFull,it.networkId,it.networkName,it.userId,it.country,it.exitIp,it.exitCountry,it.city,it.isp,it.clientId,it.proxyId].join(' ').toLowerCase();
+      if(hay.indexOf(q)<0) return false;
+    }
+    return true;
+  });
+  var accts={};
+  for(var i=0;i<items.length;i++) accts[items[i].accountId]=1;
+  var params=[];
+  if(scope!=='kept') params.push('scope='+encodeURIComponent(scope));
+  if(matchFilter && rawQ) params.push('q='+encodeURIComponent(rawQ));
+  return {items:items, count:items.length, accountCount:Object.keys(accts).length, scope:scope, matchFilter:matchFilter, query:rawQ, hasListFilter:!!(rawQ||flt!=='all'), params:params};
+}
+function familyUpdateExportSummary(){
+  var ctx=familyExportContext();
+  var chip=$('family-export-count-chip'), hint=$('family-clash-hint');
+  if(chip){
+    chip.className='chip '+(ctx.count>0?'ok':'warn');
+    chip.textContent=ctx.count>0?('可导出 '+ctx.count+' 个节点（'+ctx.accountCount+' 个账号）'):'可导出 0 个节点';
+  }
+  if(hint){
+    if(ctx.count>0){
+      var msg='本次汇总将包含 '+ctx.count+' 个家庭 IP 节点（来自 '+ctx.accountCount+' 个账号，'+(ctx.scope==='all'?'含未保留节点':'仅已保留节点')+'），含「自动测速」「故障转移」策略组与内置约 7.6 万条黑名单/去广告规则；节点名自动附带国家、账号别名、出口 IP 与 clientId 短后缀以防重名。';
+      if(!ctx.matchFilter && ctx.hasListFilter){
+        msg+=' 当前列表已开启搜索/状态筛选，未勾选“仅按当前搜索词”时仍会导出全部'+(ctx.scope==='all'?'可用':'已保留')+'节点。';
+      }
+      hint.textContent=msg;
+    }else{
+      hint.textContent=(ctx.matchFilter && ctx.query)
+        ? '当前搜索条件下没有可导出的'+(ctx.scope==='all'?'可用':'已保留')+'家庭 IP，请调整搜索词或取消勾选“仅按当前搜索词”。'
+        : '暂无可导出的已保留家庭 IP，请先完成测速并保留至少 1 条记录（或勾选“包含未保留”）。';
+    }
+  }
+}
+async function familyDownloadClash(client){
+  var ctx=familyExportContext();
+  setFamilyMsg('',true);
+  if(!ctx.count){
+    setFamilyMsg('暂无可导出的'+(ctx.scope==='all'?'可用':'已保留')+'家庭 IP，请先保留至少 1 条记录。', false);
+    return;
+  }
+  var btn=$(client==='flclash'?'family-flclash-dl':'family-clash-dl');
+  if(btn) btn.disabled=true;
+  try{
+    var qs=['client='+encodeURIComponent(client)].concat(ctx.params).join('&');
+    var r=await fetch('/api/hosted/family/clash.yaml?'+qs);
+    if(r.status===401){ location.href='/login'; return; }
+    if(!r.ok){
+      var errMsg='导出配置失败 (HTTP '+r.status+')';
+      try{ var ed=await r.json(); if(ed&&ed.error) errMsg=ed.error; }catch(e2){}
+      throw new Error(errMsg);
+    }
+    var txt=await r.text();
+    var blob=new window.Blob([txt],{type:'text/yaml;charset=utf-8'});
+    var url=URL.createObjectURL(blob);
+    var a=document.createElement('a');
+    a.href=url;
+    a.download='URnetwork-family-'+(client==='flclash'?'flclash':'clash')+(ctx.scope==='all'?'-all':'')+'.yaml';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function(){URL.revokeObjectURL(url);},1500);
+    setFamilyMsg('已导出 '+(client==='flclash'?'FlClash':'Clash Verge')+' 汇总配置（共 '+ctx.count+' 个家庭 IP 节点）。', true);
+  }catch(e){
+    setFamilyMsg(e.message||'导出配置失败', false);
+  }finally{
+    if(btn) btn.disabled=false;
+  }
+}
+async function familyPushClash(btnId, endpoint, clientName, label){
+  var ctx=familyExportContext();
+  setFamilyMsg('',true);
+  if(!ctx.count){
+    setFamilyMsg('暂无可导入的'+(ctx.scope==='all'?'可用':'已保留')+'家庭 IP，请先保留至少 1 条记录。', false);
+    return;
+  }
+  var msg='会把「URnetwork-Family」汇总订阅（共 '+ctx.count+' 个家庭 IP 节点）加进 '+clientName+' 并切换为当前配置（含「自动测速」「故障转移」策略组与内置 Shadowrocket 黑名单分流、约 7.6 万条去广告规则）。\n原配置不会被删除，之后可以切回去。继续？';
+  if(!confirm(msg)) return;
+  var b=$(btnId);
+  if(b){ b.disabled=true; b.textContent='发送中…'; }
+  try{
+    var qs=ctx.params.length?('?'+ctx.params.join('&')):'';
+    var res=await postWithStatus(endpoint+qs, {});
+    if(res.status<400 && res.data && res.data.ok){
+      if(b) b.textContent='已发送，去弹窗确认';
+      setFamilyMsg('已推送 '+ctx.count+' 个家庭 IP 到 '+clientName+'（订阅地址: '+res.data.subUrl+'）。', true);
+    }else{
+      if(b) b.textContent='导入失败';
+      setFamilyMsg((res.data&&res.data.error)||('导入 '+clientName+' 失败'), false);
+    }
+  }catch(e){
+    if(b) b.textContent='导入失败';
+    setFamilyMsg(e.message||('导入 '+clientName+' 失败'), false);
+  }finally{
+    setTimeout(function(){
+      if(b){ b.disabled=false; b.textContent=label; }
+    },2500);
+  }
+}
+on('family-export-match-filter','change',familyUpdateExportSummary);
+on('family-export-include-pending','change',familyUpdateExportSummary);
+on('family-clash-dl','click',function(){ familyDownloadClash('clash'); });
+on('family-flclash-dl','click',function(){ familyDownloadClash('flclash'); });
+on('family-push-clash','click',function(){ familyPushClash('family-push-clash','/api/hosted/family/push-clash','Clash Verge','一键导入 Clash Verge'); });
+on('family-push-flclash','click',function(){ familyPushClash('family-push-flclash','/api/hosted/family/push-flclash','FlClash','一键导入 FlClash'); });
 on('family-export','click',async function(){
   var b=this; b.disabled=true; setFamilyMsg('',true);
   try{

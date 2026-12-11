@@ -48,6 +48,9 @@ URnetwork 是 P2P 网络：出口是你家宽带上的**真人设备**，地址�
 - **网页面板**：点地区即切换，失败自动回滚到上一个地区
 - **真实出口探测**：内置极简 SOCKS5 客户端（RFC1929），走代理查 `ipinfo.io`，显示出口 IP / 城市 / 耗时
 - **节点分发**：生成节点 URI 和二维码；macOS 上可以把节点一键推进 Shadowrocket，也可以推进 Clash Verge / FlClash（走订阅地址）
+- **生成与管理住宅 IP（家庭 IP）**：支持按国家与「估计速度（KiB/s）」筛选托管 HTTPS 住宅出口、初测 3 次 + 3 分钟间隔复测 3 次、Auto Hunt 半自动筛选编排器、Ping0 / Scamalytics 人工风控核验，以及全局「家庭 IP」跨账号集中管理与 JSON 导入/导出
+- **家庭 IP 汇总导出至 Clash Verge / FlClash**：支持单节点导入 Shadowrocket / Clash Verge / FlClash，也可在「家庭 IP」页一键汇总所有账号住宅节点生成 Mihomo 配置或订阅，自带 `Proxy` / `自动测速` / `故障转移` 策略组与内置分流规则
+- **多账号池与邮箱管理**：支持授权码 / 账号密码 / JWT 三种方式管理多账号，自动同步账号邮箱、支持明文/脱敏切换与手动编辑邮箱备注、账号卡片直达住宅 IP 管理，以及故障自动切换与回滚
 - **授权码登录**：App 里点一下 Copy Auth Code，粘到面板就换到新凭据，不用找密码、不用拷文件
 - **面板密码**：加盐 SHA-256 ×10 万轮存储，会话用 HMAC 签名，改密码即让旧会话失效
 - **开机自启**：macOS 用 LaunchAgent，Linux 用 systemd user unit，一个命令装/卸
@@ -179,34 +182,69 @@ urnetd token                 # 看还剩几天
 只要 `~/Library/Application Support/urnetd/auth_state` 存在，App 就优先用它，
 以后哪怕 URnetwork App 重装、容器权限变来变去都不受影响。
 
-## 托管 HTTPS 住宅出口筛选
+## 生成住宅 IP（托管 HTTPS 住宅出口筛选）
 
-「住宅出口」页按国家调用 `/network/provider-locations` 和 `/network/find-providers2`，以平台 `quality` 桶返回候选，然后用户可以创建一条绑定指定 provider `client_id` 的托管 HTTPS 代理。
+除了把 URnetwork P2P 网络桥接成本地 SOCKS5 入口之外，面板的**「住宅出口」**页还支持按国家挑选优质节点（provider）、创建托管 HTTPS 代理、执行两阶段稳定性测速与人工风控核验，最终沉淀为可独立导入 Clash / Shadowrocket 的「家庭 IP」。
 
-- 当前免费层每天 30 GiB、最多 1 条活跃托管代理、每分钟最多新建 5 条；HTTPS 可用。SOCKS5、WireGuard 和平台强制住宅 `exit_class=residential` 是 UR Pro 功能。以 [官方价格页](https://ur.io/products) 和 [Hosted proxies 文档](https://ur.io/docs/hosted-proxies) 为准。
-- 闲置约 30 天的托管代理可能被自动回收；需要长期保留时应定期使用，并在账号面板确认状态。
-- 创建前服务会读取账号现有代理；已有任意代理时会停止，保护已存在的远程线路。测试代理只在本机配置文件中保存创建记录和 HTTPS 凭据；配置权限为 `0600`。清理按钮只会调用 `/network/remove-client` 删除本工具记录的 `client_id`。
-- 每轮检测 3 次出口 IP、HTTPS 网页访问和每次约 1 MiB 小文件下载；间隔至少 3 分钟后再做 3 次。成功仅表示这 6 次观察中出口、国家和请求可用性满足本地规则。
-- Ping0 和 Scamalytics 页面需人工查看并填写结果；查询失败或空结果不算通过。保留门槛默认要求 Ping0/Scamalytics 分数均不高于 10、Ping0 共享人数估算不高于 10、住宅标记为真且 proxy/VPN/Tor/hosting/blacklist 均未标记。
-- 通过后 Shadowrocket 使用接口返回的完整 `https_proxy_url` 手动新增 HTTPS Proxy；Clash 导出使用实际 URL 的主机名和端口，类型为 TLS HTTP 代理。导入不自动切换现有连接。
-- 托管 HTTPS URL 本身带有代理授权凭据，属于秘密。不要分享、截图或写入公开配置仓库。绑定 provider 不等于静态独享 IP；家宽离线或地址变化、风控数据库差异都会改变结果。
+![住宅出口筛选与 Auto Hunt](docs/images/hosted-auto-hunt.png)
 
-注意：旧教程所说的「免费 5 个活跃代理」已过时。官方当前限制是免费 1 个活跃代理、每分钟最多新建 5 个。`find-providers2` 的 residential 过滤同样需要 Pro；免费候选经外部 IP 检查后也只能报告当时检测结果，不能保证其他网站接受。
+### 额度规则与安全保护
+
+- **平台额度**：URnetwork 免费层当前每天 30 GiB、最多 **1 条**活跃托管代理、每分钟最多新建 **5 条**；仅支持 HTTPS 代理，SOCKS5 / WireGuard 与平台强制住宅 `exit_class=residential` 属于 UR Pro 功能（以 [官方价格页](https://ur.io/products) 与 [Hosted proxies 文档](https://ur.io/docs/hosted-proxies) 为准）。
+- **回收机制**：闲置约 30 天的托管代理可能被平台自动回收；需要长期保留时请定期使用并在账号面板确认状态。
+- **跨账号隔离与防误删**：顶部提供「当前操作账号（不切换全局 SOCKS5）」下拉框，可在不切换主 SOCKS5 代理的前提下操作账号池内任意账号的住宅出口；创建前会查询 `/network/proxies`，若该账号远端已有代理会停止创建并展示远端节点卡片（支持手动「删除远端节点」）。
+- **本地凭据保护**：托管 HTTPS 代理 URL 带有鉴权凭据，仅以 `0600` 权限保存在本机配置文件中。**不要分享、截图或写入公开配置仓库**；绑定 provider 也不等于静态独享 IP，家宽离线或地址变更仍会影响结果。
+
+### 手动筛选与生成步骤
+
+1. **选择操作账号与国家**：在「当前操作账号」下拉选中目标账号，在「按国家抽样 provider（quality 排序）」中选择国家。
+2. **按估计速度阈值过滤**：可选填写「**估计速度 > KiB/s**」（例如 `1500`），点击「查询候选」后后端会调用 `/network/provider-locations` 与 `/network/find-providers2`（`rank_mode=quality`），仅保留 `estimated_bytes_per_second` 大于设定阈值的候选（最多自动抽样 3 轮，也可点「排除已显示候选，再抽一批」继续翻批，或在输入框实时调整阈值重筛）。
+3. **创建测试代理**：点击候选行右侧「创建测试代理」，生成绑定该 `provider_id` 的托管 HTTPS 代理并显示在下方「当前候选」详情卡片中。
+4. **两阶段 6 次稳定性测速**：
+   - 点击「**初测 3 次**」：连续 3 次走该代理查询出口 IP、国家代码、HTTPS 网页可达性及约 `1 MiB` 小文件下载速度。
+   - **等待至少 3 分钟**后点击「**间隔复测 3 次**」：再次执行 3 次探测，验证 6 次出口 IP 一致、目标国家匹配且下载完整。
+5. **Ping0 / Scamalytics 人工风控核验与保留**：
+   - 点击「打开 Ping0」与「打开 Scamalytics」人工查看 IP 风险与住宅属性（查询失败或留空不算通过）。
+   - 填写「Ping0 风控分」「Ping0 共享人数估算」「Scamalytics 欺诈分」并勾选风险标记，点击「保存检测记录」或「**通过并保留**」。
+   - 默认保留门槛要求：6 次测速全部通过、Ping0 与 Scamalytics 分数均 **≤ 10**、Ping0 共享人数估算 **≤ 10**、勾选「住宅」且 Proxy / VPN / Tor / 机房 / 黑名单均未标记。若 6 次测速已通过但风控分未达标，可在弹窗二次确认后强制保留；若不满意则点击「**淘汰并删除远端**」释放远端代理。
+
+![住宅出口代理详情与风控核验](docs/images/hosted-filter-detail.png)
+
+> 只有点击「通过并保留」后，详情卡片才会启用「复制 HTTPS URL」、Shadowrocket 二维码/分享链接与一键导入，以及 Clash Verge / FlClash 单节点配置下载与订阅导入。
+
+注意：旧教程所说的「免费 5 个活跃代理」已过时；`find-providers2` 的平台级 residential 过滤同样需要 Pro，免费候选需结合上述 6 次测速与外部风控页人工核验。
 
 ### 住宅出口半自动筛选（Auto Hunt）
 
-在「住宅出口」页提供受控的后台半自动筛选编排器，自动串联「抽样 → 创建代理 → 初测 3 次 → 不达标自动释放 → 等待 3 分钟复测 3 次」，并在全部通过后停在 **`awaiting_review`（待人工终审）**，绝不自动绕过人工 Ping0 / Scamalytics 核验与保留门槛：
+在「住宅出口」页中部提供受控的后台半自动筛选编排器，自动串联「**抽样 → 建代理 → 初测 3 次 → 不达标自动释放 → 等待 3 分钟复测 3 次**」，并在全部通过后停在 **`awaiting_review`（待人工终审）**，绝不自动绕过人工 Ping0 / Scamalytics 核验与保留门槛：
 
-- **可配置参数**：目标两位国家代码 `country`、最大尝试候选数 `maxCandidates`（默认 20，上限 50）、可选单次延迟上限 `maxLatencyMs`（ms，`0` 表示不限）、最小下载字节数 `minDownloadBytes`（默认 1 MiB）以及多账号空闲轮询开关 `multiAccount`。
+- **可配置参数**：目标两位国家代码 `country`、最大尝试候选数 `maxCandidates`（默认 `20`，上限 `50`）、可选单次延迟上限 `maxLatencyMs`（ms，`0` 表示不限）、最小下载字节数 `minDownloadBytes`（默认 `1 MiB`）以及「**多账号空闲轮询**」开关 `multiAccount`。
 - **保护现有线路**：创建前检查远程 `/network/proxies`；单账号模式若账号已有托管代理则直接中止并保留原线路；开启 `multiAccount` 后仅使用池中「已启用、健康且空闲（`activeCount == 0`）」账号的 token 与 `HostedByAccount[acctID]` 状态，遇到已有代理或 1 分钟 5 次创建限频时自动跳过/切换其他空闲账号，**绝不切换全局 SOCKS5 主账号**。
-- **自动淘汰与限频冷却**：初测或 3 分钟复测中任一次出现错误、IP 漂移、国家代码不一致、下载不完整或超过延迟上限，自动调用 `/network/remove-client` 释放临时代理并将 `client_id` 累积加入 `exclude_client_ids`；所有可用账号均命中 1 分钟限频时进入 `rate_limited_wait` 倒计时等待；手动停止筛选时若仍处于未终审的试测阶段，自动清理本轮创建的临时代理（已进入 `awaiting_review` 的候选则保留供人工决定删留）。
-- **人工终审闭环**：进入 `awaiting_review` 后面板高亮展示候选 IP、地区、ASN/ISP、6 次测速摘要、所属账号与 Ping0 / Scamalytics 核查链接，支持针对命中账号直接提交人工打分、`通过并保留`（`/api/hosted/keep`）或 `淘汰并删除`（`/api/hosted/remove`）。
+- **自动淘汰与限频冷却**：初测或 3 分钟复测中任一次出现错误、IP 漂移、国家代码不一致、下载不完整或超过延迟上限，自动调用 `/network/remove-client` 释放临时代理并将 `client_id` 累积加入 `exclude_client_ids`；所有可用账号均命中 1 分钟限频时进入 `rate_limited_wait` 倒计时等待；手动点「停止筛选」时若仍处于未终审的试测阶段，自动清理本轮创建的临时代理（已进入 `awaiting_review` 的候选则保留供人工决定删留）。
+- **人工终审闭环**：进入 `awaiting_review` 后面板高亮展示候选 IP、地区、ASN/ISP、6 次测速摘要、所属账号与 Ping0 / Scamalytics 核查链接，支持针对命中账号直接提交人工打分、「通过并保留」（`/api/hosted/keep`）或「淘汰并删除远端」（`/api/hosted/remove`）。
+
+## 全局「家庭 IP」集中管理与客户端导出
+
+点击左侧栏**「家庭 IP」**（或「住宅出口」页顶部的「全部家庭 IP」），即可在不切换全局 SOCKS5 主账号的前提下，集中管理账号池内所有账号已生成的住宅 IP：
+
+![全局家庭 IP 管理与 Clash 汇总导出](docs/images/family-ip-hub.png)
+
+- **跨账号总览与筛选**：顶部徽标实时汇总「共 N 条 / 已保留 / 待核验」；支持按账号别名、邮箱、`accountId`、`networkId`、国家、出口 IP、城市、ISP、`clientId`、`proxyId` 关键词搜索，并按「全部状态 / 仅已保留 / 仅未保留/测试中」过滤；右上角提供「**显示完整邮箱**」勾选框，可随时在脱敏邮箱与完整邮箱之间切换。
+- **原位详情管理与清理**：点击卡片上的「**管理详情**」即可在当前页面展开完整详情面板（执行初测/复测、填写 Ping0/Scamalytics 评分、保留或生成二维码）；卡片支持「**删除远端并移除**」（向官方 `/network/remove-client` 释放远端并清理本地）或「**仅移除本地记录**」（仅从本机列表移除，不动远端代理）；点击顶部「**扫描远端节点**」可并发查询账号池内各账号远端 `/network/proxies` 记录并一键释放孤立远端节点。
+- **JSON 备份与导入合并**：
+  - 点击「**导出 JSON**」（`GET /api/hosted/family/export`）可导出格式为 `urnetd-hosted-family`（`version: 1`）的 JSON 文件（支持按 `?accountId=` / `?clientId=` 过滤）。
+  - 点击「**导入 JSON**」（`POST /api/hosted/family/import`）可上传文件或粘贴 JSON 文本（单次上限 `4 MiB` / `500` 条），支持 **智能去重合并（`merge`）** 与 **跳过已存在同 `clientId` 记录（`skip_existing`）** 两种模式，按 `accountId` / `networkId` / `networkName` / `alias` 自动匹配本地账号并严格校验格式、国家代码、HTTPS 地址与风控字段。
+- **单节点与汇总导出至 Clash Verge / FlClash / Shadowrocket**：
+  - **单节点导出**：在「住宅出口」详情区或「家庭 IP」列表卡片中，已保留节点支持「复制 HTTPS URL」、「导入 Shadowrocket」（扫码或 `shadowrocket://add/...` 深链）、「下载 Clash Verge / FlClash 配置」以及「一键导入 Clash Verge / FlClash」（不切换当前主 SOCKS5 连接）。
+  - **汇总导出至 Clash Verge / FlClash**：在「家庭 IP」页的「**汇总导出至 Clash**」工具栏，可实时查看当前可导出节点与所属账号数，勾选「仅按当前搜索词」或「包含未保留」（需已有有效 HTTPS 地址）后，点击「**下载汇总 Clash Verge 配置**」「**下载汇总 FlClash 配置**」或「**一键导入 Clash Verge**」「**一键导入 FlClash**」（订阅名称为 `URnetwork-Family` 或 `URnetwork-Family-All`，订阅地址 `/sub/hosted/family/<token>.yaml`）。
+  - **汇总配置特性**：所有节点按 `<国旗> <CC> · <账号别名> · <城市> · <出口IP> · <clientId后缀>` 命名并自动防重名，生成 `Proxy`（手动选择）、`自动测速`（`url-test`，300 秒测速，50ms 容差）和 `故障转移`（`fallback`，300 秒探测）三个策略组，内置约 7.6 万条 Shadowrocket 黑名单分流与去广告规则；调用接口时还可通过 `includeLocal=1` 一并附带本地 SOCKS5 节点。
 
 ## 多账号管理与手动/自动切换
 
 一个本地 SOCKS5 入口（默认 `9999`）背后只跑一个 `socksproxy` 子进程，多账号池通过**热切换当前活跃账号**让下游 Shadowrocket / Clash 订阅无感复用同一本地入口。
 
-- **独立凭据落盘与静态加密**：配置目录为 `0700`，每个账号在 `<配置目录>/accounts/<id>.auth_state` 单独存放 `0600` 凭据文件（从旧版单账号配置首次启动会自动无损迁移）。若设置了面板管理密码，保存的备用账号密码会以面板密码派生密钥做 AES-GCM 静态加密；未设面板密码时以 `0600` 文件权限保护。所有 `/api/accounts*` 响应均严格脱敏，不返回完整 JWT、明文密码或托管代理 URL。
+- **独立凭据落盘与静态加密**：配置目录为 `0700`，每个账号在 `<配置目录>/accounts/<id>.auth_state` 单独存放 `0600` 凭据文件（从旧版单账号配置首次启动会自动无损迁移）。若设置了面板管理密码，保存的备用账号密码会以面板密码派生密钥做 AES-GCM 静态加密；未设面板密码时以 `0600` 文件权限保护。所有 `/api/accounts*` 响应均默认严格脱敏，不返回完整 JWT、明文密码或托管代理 URL（仅在显式勾选「显示完整邮箱」时附加 `userAuthFull` 供查看与编辑）。
+- **账号邮箱自动同步与编辑**：通过授权码或 JWT 添加账号，或服务启动后后台巡检时，会自动调用官方 `/network/user` 拉取账号绑定的邮箱；也可在账号卡片点击「**编辑邮箱**」手动补充或修改邮箱备注，并在「账号」页与「家庭 IP」页通过「显示完整邮箱」开关切换明文/脱敏展示。
 - **手动切换与失败回滚**：可在面板顶部快速切换器、「账号」页或 CLI `urnetd account use <id|别名>` 切换活跃账号。切换过程中 `socksproxy` 若启动失败会自动回滚到原活跃账号，同时刷新地区列表缓存与退出探测。
 - **保守自动切换策略**（默认开启，可切换 `priority` 优先级或 `round_robin` 轮询）：
   - **仅在主 SOCKS5 链路故障时触发**：认证失效（HTTP 401/403 且续期失败）、账号封禁/配额耗尽、或确认本机直连 URnetwork API 正常后的连续进程崩溃 / 连续 3 次出口探测失败。
@@ -241,13 +279,16 @@ urnetd token                 # 看还剩几天
 
 ## 面板长什么样
 
-左侧栏切换视图：仪表盘 / 地区 / 节点 / 住宅出口 / 账号 / 设置，顶栏提供当前活跃账号状态徽标与快速切换下拉，右下角还有个可拖拽的 Volt 悬浮球（含账号快捷跳转）。
+左侧栏切换视图：仪表盘 / 地区 / 节点 / 住宅出口 / 家庭 IP / 账号 / 设置，顶栏提供当前活跃账号状态徽标与快速切换下拉，右下角还有个可拖拽的 Volt 悬浮球（含账号快捷跳转）。
 
 ### 账号管理
 
+![账号管理与住宅 IP 直达入口](docs/images/accounts-pool.png)
+
 在「账号」页可完成：
 - **添加账号**：支持一次性授权码、账号密码（可选加密保存备用凭据）、粘贴 JWT / `.auth_state` 三种方式，并可设置别名、优先级与是否加入自动池。
-- **账号池管理**：查看每个账号的健康状态（健康 / 快过期 / 已过期 / 限流冷却 / 已封禁）、JWT 剩余天数、冷却倒计时与最近错误；支持一键设为活跃、单账号/全池在线校验续期、启停自动池、上移/下移优先级、改别名、重置健康与删除。
+- **账号池与邮箱管理**：查看每个账号的健康状态（健康 / 快过期 / 已过期 / 限流冷却 / 已封禁）、JWT 剩余天数、冷却倒计时与最近错误；支持切换「显示完整邮箱」与点击「编辑邮箱」维护账号邮箱备注；支持一键设为活跃、单账号/全池在线校验续期、启停自动池、上移/下移优先级、改别名、重置健康与删除。
+- **住宅 IP 状态摘要与直达入口**：每张账号卡片实时展示该账号已生成的住宅 IP 状态（`家庭 IP 已保留` / `住宅 IP 测试中 (x/6)` / `尚未生成`）、出口 IP 与风控得分，提供「**管理家庭 IP**」或「**添加/筛选住宅 IP**」按钮直达对应账号的住宅出口页面。
 - **自动切换策略**：开启/关闭故障自动切换，配置 `priority` / `round_robin` 选号策略、防抖秒数、探测失败阈值与 10 分钟熔断上限。
 
 ### 仪表盘
@@ -340,14 +381,35 @@ urnetd upgrade [check] [--force] [--mirror <前缀>]    检查或从 GitHub Rele
 | GET/POST | `/api/token` | 看/写当前活跃账号 JWT |
 | POST | `/api/auth-code` | `{"code":"..."}` 授权码登录（同步当前活跃账号） |
 | POST | `/api/login-cred` | `{"userAuth","password","remember"}` 账号登录（同步当前活跃账号） |
-| GET/POST | `/api/accounts` | 获取账号池与策略 / 添加账号（`mode`: `auth_code`/`password`/`token`） |
-| PATCH/DELETE | `/api/accounts/{id}` | 修改账号别名、优先级、启用状态、重置健康 / 删除账号 |
+| GET/POST | `/api/accounts` | 获取账号池与策略（`?reveal=1` 附带完整邮箱） / 添加账号（`mode`: `auth_code`/`password`/`token`） |
+| PATCH/DELETE | `/api/accounts/{id}` | 修改账号别名、优先级、启用状态、邮箱备注（`userAuth`）、重置健康 / 删除账号 |
 | POST | `/api/accounts/switch` | `{"id"` 或 `"target"}` 手动切换活跃账号（失败自动回滚） |
 | POST | `/api/accounts/check` | `{"id"}` 在线校验与按需续期（省略 `id` 则校验全池） |
 | GET/PUT | `/api/accounts/policy` | 读取或更新自动切换策略 |
+| GET | `/api/hosted/status` | 获取指定账号与 `clientId` 的托管代理状态与额度（支持 `accountId` / `clientId` / `reveal=1`） |
+| GET | `/api/hosted/remote` | 并发扫描账号池在 URnetwork 远端 `/network/proxies` 的活跃托管节点 |
+| GET | `/api/hosted/locations` | 获取可用的托管出口国家列表与在线数量 |
+| GET | `/api/hosted/providers` | 按国家抽样 provider（支持 `country`、`accountId`、`minSpeedKbps`、`exclude`） |
+| POST | `/api/hosted/create` | 为指定账号与 `providerId` 创建托管 HTTPS 测试代理 |
+| POST | `/api/hosted/test` | 执行 `initial`（初测 3 次）或 `delayed`（3 分钟间隔复测 3 次）测速 |
+| POST | `/api/hosted/reputation` | 保存人工 Ping0 / Scamalytics 分数与风险标记 |
+| POST | `/api/hosted/keep` | 校验通过后标记保留（`{"force":true}` 可忽略风控分数门槛强制保留） |
+| POST | `/api/hosted/remove` | 删除远端节点并移除本地记录（`localOnly:true` 仅删本地，`forceRemote:true` 允许删除已保留节点） |
+| GET | `/api/hosted/clash.yaml` | 下载单条已保留住宅 IP 的 Clash Verge / FlClash YAML 配置（`?client=clash|flclash`） |
+| GET | `/api/hosted/shadowrocket` | 获取单条已保留住宅 IP 的 `httpsProxyUrl` 与 Shadowrocket 分享链接 |
+| GET | `/api/hosted/qr` | 生成单条已保留住宅 IP 的 Shadowrocket 二维码 PNG |
+| POST | `/api/hosted/push-shadowrocket` | 推送单条已保留住宅 IP 至 Shadowrocket（macOS） |
+| POST | `/api/hosted/push-clash` / `/api/hosted/push-flclash` | 推送单条已保留住宅 IP 订阅至 Clash Verge / FlClash |
+| GET | `/sub/hosted/<token>.yaml` | 单条已保留住宅 IP 的 Clash / Mihomo 订阅（令牌鉴权，无需登录态） |
 | GET | `/api/hosted/hunt` | 获取住宅出口半自动筛选脱敏状态、进度、倒计时与待审候选摘要 |
 | POST | `/api/hosted/hunt/start` | 启动半自动筛选（`country`、`multiAccount`、`maxLatencyMs`、`minDownloadBytes`、`maxCandidates`） |
 | POST | `/api/hosted/hunt/stop` | 停止半自动筛选（未终审时自动清理本轮临时代理；已入 `awaiting_review` 则保留） |
+| GET | `/api/hosted/family` | 获取所有账号已生成的家庭 IP 汇总列表（`?reveal=1` 附带完整邮箱） |
+| GET | `/api/hosted/family/export` | 导出家庭 IP 记录 JSON（支持 `?accountId=&clientId=` 过滤） |
+| POST | `/api/hosted/family/import` | 导入并校验家庭 IP JSON（`mode`: `merge` 或 `skip_existing`） |
+| GET | `/api/hosted/family/clash.yaml` | 下载汇总家庭 IP 的 Clash Verge / FlClash 配置（`client`、`scope=kept|all`、`q`、`accountId`、`includeLocal`、`host`） |
+| POST | `/api/hosted/family/push-clash` / `/api/hosted/family/push-flclash` | 一键推送家庭 IP 汇总订阅至 Clash Verge / FlClash（含 `Proxy` / `自动测速` / `故障转移` 策略组） |
+| GET | `/sub/hosted/family/<token>.yaml` | 家庭 IP 汇总 Clash / Mihomo 订阅（令牌鉴权，无需登录态） |
 | GET | `/api/upgrade/status` | 获取当前版本、平台、升级策略、最新版本信息与升级进度 |
 | POST | `/api/upgrade/check` | 立即检查 GitHub 最新 Release（可选 `{"mirrorUrl":"..."}`） |
 | GET/PUT/POST | `/api/upgrade/policy` | 读取或更新并持久化在线升级策略（`autoCheck`、`checkIntervalHours`、`mirrorUrl`、`autoBackup`） |
