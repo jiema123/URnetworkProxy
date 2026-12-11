@@ -23,6 +23,7 @@ func buildFamilyTestMux(s *Server) http.Handler {
 	mux.HandleFunc("/api/accounts", s.authWrap(s.handleAccounts))
 	mux.HandleFunc("/api/accounts/switch", s.authWrap(s.handleAccountSwitch))
 	mux.HandleFunc("/api/hosted/status", s.authWrap(s.handleHostedStatus))
+	mux.HandleFunc("/api/hosted/remote", s.authWrap(s.handleHostedRemote))
 	mux.HandleFunc("/api/hosted/locations", s.authWrap(s.handleHostedLocations))
 	mux.HandleFunc("/api/hosted/providers", s.authWrap(s.handleHostedProviders))
 	mux.HandleFunc("/api/hosted/create", s.authWrap(s.handleHostedCreate))
@@ -602,12 +603,18 @@ func TestHostedFamilyExportImportMergeAndMultiProxy(t *testing.T) {
 	for _, needle := range []string{
 		`id="hosted-min-speed"`,
 		`id="hosted-acct-sel"`,
+		`id="hosted-remove-local"`,
+		`id="hosted-existing-box"`,
 		`data-view="family"`,
 		`id="view-family"`,
 		`id="family-export"`,
 		`id="family-import-submit"`,
+		`id="family-scan-remote"`,
+		`id="family-reveal-email"`,
+		`id="acct-reveal-email"`,
 		`id="family-list"`,
 		`/api/hosted/family`,
+		`/api/hosted/remote`,
 		`/api/hosted/family/export`,
 		`/api/hosted/family/import`,
 	} {
@@ -685,5 +692,211 @@ func TestHostedDelayedIntervalThreeMinutes(t *testing.T) {
 		if !strings.Contains(page, needle) {
 			t.Fatalf("page missing updated 3-minute copy %q", needle)
 		}
+	}
+}
+
+func TestForceRemoveKeptAndRemoteOnlyAnd401Proxies(t *testing.T) {
+	_, s := setupTestEnv(t)
+	if err := setPassword("pass-force-rm"); err != nil {
+		t.Fatal(err)
+	}
+	jwtA := makeTestJWT("net-fa", "mrfang66", "user-fa", "", 20*24*time.Hour)
+	a, err := s.addOrUpdateAccount("token", jwtA, "mrfang66@gmail.com", "", "mrfang66", 1, true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwtB := makeTestJWT("net-fb", "muse002", "user-fb", "", 20*24*time.Hour)
+	b, err := s.addOrUpdateAccount("token", jwtB, "muse002@justnow.uk", "", "muse002", 2, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := updateConf(func(c *savedConf) error {
+		setHostedAccountState(c, a.ID, hostedAccountState{
+			Proxy: hostedProxyState{
+				Owned:      true,
+				Kept:       true,
+				ProviderID: "prov-kept",
+				ProxyID:    "px-kept",
+				ClientID:   "cli-kept",
+				Country:    "US",
+				HTTPSURL:   "https://u:p@198.51.100.88:7143",
+			},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var proxiesMode string // "", "401"
+	var removeMode string  // "", "401", "not_exist"
+	remoteClients := map[string][]hostedRemoteProxy{
+		jwtA: {{ClientID: "cli-kept", Description: "kept node"}},
+		jwtB: {{ClientID: "cli-remote-only", Description: "orphan node"}},
+	}
+	remoteClients[jwtA][0].ProxyClient.ProxyID = "px-kept"
+	remoteClients[jwtB][0].ProxyClient.ProxyID = "px-remote-only"
+	var removedIDs []string
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch r.URL.Path {
+		case "/network/proxies":
+			if proxiesMode == "401" {
+				http.Error(w, "Not authorized.", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"clients": remoteClients[tok]})
+		case "/network/remove-client":
+			var req struct {
+				ClientID string `json:"client_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if removeMode == "401" {
+				http.Error(w, "Not authorized.", http.StatusUnauthorized)
+				return
+			}
+			if removeMode == "not_exist" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"error":{"message":"Client does not exist."}}`))
+				return
+			}
+			removedIDs = append(removedIDs, req.ClientID)
+			cur := remoteClients[tok]
+			next := cur[:0]
+			for _, it := range cur {
+				if it.ClientID != req.ClientID {
+					next = append(next, it)
+				}
+			}
+			remoteClients[tok] = next
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+	t.Setenv("URNET_API_URL", api.URL)
+
+	srv := httptest.NewServer(buildFamilyTestMux(s))
+	defer srv.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	lr, err := client.Post(srv.URL+"/api/login", "application/json", strings.NewReader(`{"password":"pass-force-rm"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lr.Body.Close()
+
+	// 1. /api/hosted/family 默认脱敏、?reveal=1 返回 userAuthFull 与 userId
+	famMasked, err := client.Get(srv.URL + "/api/hosted/family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	famMaskedRaw, _ := io.ReadAll(famMasked.Body)
+	famMasked.Body.Close()
+	if strings.Contains(string(famMaskedRaw), "mrfang66@gmail.com") || !strings.Contains(string(famMaskedRaw), "mr***@gmail.com") {
+		t.Fatalf("family default should mask email, got %s", string(famMaskedRaw))
+	}
+	famRev, err := client.Get(srv.URL + "/api/hosted/family?reveal=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	famRevRaw, _ := io.ReadAll(famRev.Body)
+	famRev.Body.Close()
+	if !strings.Contains(string(famRevRaw), `"userAuthFull":"mrfang66@gmail.com"`) || !strings.Contains(string(famRevRaw), `"userId":"user-fa"`) {
+		t.Fatalf("family ?reveal=1 missing userAuthFull or userId: %s", string(famRevRaw))
+	}
+
+	// 2. /api/hosted/remote?reveal=1 扫出仅远端存在的 cli-remote-only
+	scanResp, err := client.Get(srv.URL + "/api/hosted/remote?reveal=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanRaw, _ := io.ReadAll(scanResp.Body)
+	scanResp.Body.Close()
+	if scanResp.StatusCode != 200 || !strings.Contains(string(scanRaw), `"clientId":"cli-remote-only"`) || !strings.Contains(string(scanRaw), `"inLocal":false`) {
+		t.Fatalf("unexpected /api/hosted/remote response: %d %s", scanResp.StatusCode, string(scanRaw))
+	}
+
+	// 3. 未传 forceRemote 时删除 kept 代理保持向后兼容拦截 (409)
+	noForceResp, err := client.Post(srv.URL+"/api/hosted/remove", "application/json", strings.NewReader(fmt.Sprintf(`{"accountId":%q,"clientId":"cli-kept"}`, a.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noForceResp.Body.Close()
+	if noForceResp.StatusCode != 409 {
+		t.Fatalf("expected 409 without forceRemote on kept proxy, got %d", noForceResp.StatusCode)
+	}
+
+	// 4. 仅远端存在的 existing 代理可通过 forceRemote=true 直接从面板释放
+	rmRemoteResp, err := client.Post(srv.URL+"/api/hosted/remove", "application/json", strings.NewReader(fmt.Sprintf(`{"accountId":%q,"clientId":"cli-remote-only","forceRemote":true}`, b.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmRemoteRaw, _ := io.ReadAll(rmRemoteResp.Body)
+	rmRemoteResp.Body.Close()
+	if rmRemoteResp.StatusCode != 200 {
+		t.Fatalf("expected forceRemote remove of remote-only existing proxy to succeed, got %d %s", rmRemoteResp.StatusCode, string(rmRemoteRaw))
+	}
+	if len(remoteClients[jwtB]) != 0 {
+		t.Fatalf("expected cli-remote-only removed remotely, left=%+v", remoteClients[jwtB])
+	}
+
+	// 5. 当 /network/proxies 返回 401 Not authorized. 时：
+	// 5a) 若 /network/remove-client 也返回 401，应透传清晰 401 错误且不误删本地记录
+	proxiesMode = "401"
+	removeMode = "401"
+	rm401Resp, err := client.Post(srv.URL+"/api/hosted/remove", "application/json", strings.NewReader(fmt.Sprintf(`{"accountId":%q,"clientId":"cli-kept","forceRemote":true}`, a.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rm401Raw, _ := io.ReadAll(rm401Resp.Body)
+	rm401Resp.Body.Close()
+	if rm401Resp.StatusCode != 409 || !strings.Contains(string(rm401Raw), "401") || !strings.Contains(string(rm401Raw), "Not authorized.") {
+		t.Fatalf("expected clear 401 Not authorized error, got %d %s", rm401Resp.StatusCode, string(rm401Raw))
+	}
+	if len(allHostedProxies(getHostedAccountState(loadConf(), a.ID))) != 1 {
+		t.Fatalf("local kept record must be preserved when remote remove-client fails with 401")
+	}
+
+	// 5b) 若 /network/proxies 仍返回 401，但 /network/remove-client 返回 Client does not exist.，应清理本地记录并成功
+	removeMode = "not_exist"
+	rmGoneResp, err := client.Post(srv.URL+"/api/hosted/remove", "application/json", strings.NewReader(fmt.Sprintf(`{"accountId":%q,"clientId":"cli-kept","forceRemote":true}`, a.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmGoneRaw, _ := io.ReadAll(rmGoneResp.Body)
+	rmGoneResp.Body.Close()
+	if rmGoneResp.StatusCode != 200 {
+		t.Fatalf("expected 200 when remove-client reports Client does not exist, got %d %s", rmGoneResp.StatusCode, string(rmGoneRaw))
+	}
+	if len(allHostedProxies(getHostedAccountState(loadConf(), a.ID))) != 0 {
+		t.Fatalf("expected local kept record cleared when remote client does not exist")
+	}
+
+	// 5c) 若 /network/proxies 仍返回 401，但 /network/remove-client 正常成功（200），也不被 401 阻断
+	if err := updateConf(func(c *savedConf) error {
+		setHostedAccountState(c, a.ID, hostedAccountState{
+			Proxy: hostedProxyState{Owned: true, Kept: true, ProviderID: "p2", ClientID: "cli-kept-2", Country: "US", HTTPSURL: "https://u:p@198.51.100.89:7143"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	removeMode = ""
+	rmPassResp, err := client.Post(srv.URL+"/api/hosted/remove", "application/json", strings.NewReader(fmt.Sprintf(`{"accountId":%q,"clientId":"cli-kept-2","forceRemote":true}`, a.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmPassRaw, _ := io.ReadAll(rmPassResp.Body)
+	rmPassResp.Body.Close()
+	if rmPassResp.StatusCode != 200 || len(allHostedProxies(getHostedAccountState(loadConf(), a.ID))) != 0 {
+		t.Fatalf("expected 200 and local cleanup when remove-client succeeds despite /network/proxies 401, got %d %s", rmPassResp.StatusCode, string(rmPassRaw))
+	}
+	if len(removedIDs) < 2 || removedIDs[len(removedIDs)-1] != "cli-kept-2" {
+		t.Fatalf("expected /network/remove-client called for cli-kept-2, got %v", removedIDs)
 	}
 }

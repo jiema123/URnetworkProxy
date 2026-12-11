@@ -28,6 +28,9 @@ type hostedFamilyItem struct {
 	AccountAlias       string        `json:"accountAlias"`
 	NetworkID          string        `json:"networkId,omitempty"`
 	NetworkName        string        `json:"networkName,omitempty"`
+	UserID             string        `json:"userId,omitempty"`
+	UserAuth           string        `json:"userAuth,omitempty"`
+	UserAuthFull       string        `json:"userAuthFull,omitempty"`
 	AccountStatus      string        `json:"accountStatus,omitempty"`
 	AccountActive      bool          `json:"accountActive"`
 	AccountMissing     bool          `json:"accountMissing,omitempty"`
@@ -204,6 +207,10 @@ func orderedHostedAccounts(c savedConf) ([]string, map[string]Account) {
 }
 
 func (s *Server) listHostedFamily() map[string]any {
+	return s.listHostedFamilyWithReveal(false)
+}
+
+func (s *Server) listHostedFamilyWithReveal(reveal bool) map[string]any {
 	c := loadConf()
 	if migrateAccountsLocked(&c) {
 		_ = saveConf(c)
@@ -237,11 +244,18 @@ func (s *Server) listHostedFamily() map[string]any {
 				netName = p.NetworkName
 			}
 			passed, exitIP, exitCountry, exitCC, city, asn, isp, avgLat := summarizeHostedProxyChecks(p)
+			uaFull := ""
+			if reveal && strings.TrimSpace(acct.UserAuth) != "" {
+				uaFull = strings.TrimSpace(acct.UserAuth)
+			}
 			item := hostedFamilyItem{
 				AccountID:       acctID,
 				AccountAlias:    alias,
 				NetworkID:       acct.NetworkID,
 				NetworkName:     netName,
+				UserID:          acct.UserID,
+				UserAuth:        maskUserAuth(acct.UserAuth),
+				UserAuthFull:    uaFull,
 				AccountStatus:   acct.Status,
 				AccountActive:   acctID != "" && acctID == c.ActiveAccountID,
 				AccountMissing:  !inPool && !(acctID == "default" && len(c.Accounts) == 0),
@@ -614,7 +628,7 @@ func (s *Server) handleHostedFamily(w http.ResponseWriter, r *http.Request) {
 		writeHostedJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
-	writeHostedJSON(w, http.StatusOK, s.listHostedFamily())
+	writeHostedJSON(w, http.StatusOK, s.listHostedFamilyWithReveal(parseBoolQuery(r, "reveal")))
 }
 
 func (s *Server) handleHostedFamilyExport(w http.ResponseWriter, r *http.Request) {

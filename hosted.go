@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/skip2/go-qrcode"
@@ -376,10 +377,27 @@ func hostedAPI(ctx context.Context, method, path, token string, input, output an
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errWrap struct {
-			Error hostedAPIError `json:"error"`
+			Message string         `json:"message"`
+			Error   hostedAPIError `json:"error"`
 		}
 		_ = json.Unmarshal(raw, &errWrap)
-		return classifyHTTPAPIError(resp.StatusCode, errWrap.Error.Message, errWrap.Error.ClientLimitExceeded, errWrap.Error.UpgradeRequired)
+		msg := strings.TrimSpace(errWrap.Error.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(errWrap.Message)
+		}
+		if msg == "" {
+			plain := strings.TrimSpace(string(raw))
+			if plain != "" && !strings.HasPrefix(plain, "<") {
+				if len(plain) > 200 {
+					plain = plain[:200]
+				}
+				msg = plain
+			}
+		}
+		if resp.StatusCode == http.StatusUnauthorized && msg != "" && !strings.Contains(msg, "401") {
+			msg = fmt.Sprintf("HTTP 401 %s", msg)
+		}
+		return classifyHTTPAPIError(resp.StatusCode, msg, errWrap.Error.ClientLimitExceeded, errWrap.Error.UpgradeRequired)
 	}
 	if output == nil {
 		return nil
@@ -602,6 +620,8 @@ func (s *Server) hostedProvidersCtx(ctx context.Context, tok, countryCode string
 
 type hostedRemoteProxy struct {
 	ClientID    string `json:"client_id"`
+	Description string `json:"description,omitempty"`
+	CreateTime  string `json:"create_time,omitempty"`
 	ProxyClient struct {
 		ProxyID  string `json:"proxy_id"`
 		HTTPSURL string `json:"https_proxy_url"`
@@ -637,6 +657,10 @@ func (s *Server) hostedStatusForAccount(targetAcctID string) (map[string]any, er
 }
 
 func (s *Server) hostedStatusForAccountAndClient(targetAcctID, targetClientID string) (map[string]any, error) {
+	return s.hostedStatusForAccountClientReveal(targetAcctID, targetClientID, false)
+}
+
+func (s *Server) hostedStatusForAccountClientReveal(targetAcctID, targetClientID string, reveal bool) (map[string]any, error) {
 	c := loadConf()
 	target := strings.TrimSpace(targetAcctID)
 	inPool := true
@@ -646,6 +670,10 @@ func (s *Server) hostedStatusForAccountAndClient(targetAcctID, targetClientID st
 		}
 	}
 	acctID, alias, _ := resolveAccountFromConf(c, target)
+	var acctRec Account
+	if idx := findAccountIndex(c.Accounts, acctID); idx >= 0 {
+		acctRec = c.Accounts[idx]
+	}
 	st := getHostedAccountState(c, acctID)
 	allProxies := allHostedProxies(st)
 	if !inPool && len(allProxies) == 0 {
@@ -685,10 +713,27 @@ func (s *Server) hostedStatusForAccountAndClient(targetAcctID, targetClientID st
 		}
 	}
 
-	ids := make([]map[string]string, 0, len(proxies))
+	localByID := map[string]bool{}
+	for _, lp := range allProxies {
+		if lp.ClientID != "" {
+			localByID[lp.ClientID] = true
+		}
+	}
+	ids := make([]map[string]any, 0, len(proxies))
 	remoteHasLocal := false
 	for _, p := range proxies {
-		ids = append(ids, map[string]string{"clientId": p.ClientID, "proxyId": p.ProxyClient.ProxyID})
+		entry := map[string]any{
+			"clientId": p.ClientID,
+			"proxyId":  p.ProxyClient.ProxyID,
+			"inLocal":  localByID[p.ClientID],
+		}
+		if strings.TrimSpace(p.Description) != "" {
+			entry["description"] = strings.TrimSpace(p.Description)
+		}
+		if strings.TrimSpace(p.CreateTime) != "" {
+			entry["createTime"] = strings.TrimSpace(p.CreateTime)
+		}
+		ids = append(ids, entry)
 		if local.ClientID != "" && p.ClientID == local.ClientID {
 			remoteHasLocal = true
 		}
@@ -699,6 +744,9 @@ func (s *Server) hostedStatusForAccountAndClient(targetAcctID, targetClientID st
 		"accountId":                acctID,
 		"accountAlias":             alias,
 		"accountInPool":            inPool,
+		"accountNetworkId":         acctRec.NetworkID,
+		"accountUserId":            acctRec.UserID,
+		"accountUserAuth":          maskUserAuth(acctRec.UserAuth),
 		"activeCount":              len(proxies),
 		"freeActiveCap":            1,
 		"freeCreatePerMinute":      5,
@@ -709,6 +757,9 @@ func (s *Server) hostedStatusForAccountAndClient(targetAcctID, targetClientID st
 		"remoteMissing":            remoteMissing,
 		"residentialLockAvailable": false,
 		"socksAvailable":           false,
+	}
+	if reveal && strings.TrimSpace(acctRec.UserAuth) != "" {
+		out["accountUserAuthFull"] = strings.TrimSpace(acctRec.UserAuth)
 	}
 	if remoteErr != "" {
 		out["remoteError"] = remoteErr
@@ -836,17 +887,35 @@ func (s *Server) removeHostedProxyForAccount(targetAcctID string) (string, error
 	return s.removeHostedProxyForAccountClient(targetAcctID, "", false)
 }
 
+func isRemoteClientMissingErr(err error, errMsg string) bool {
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound {
+			return true
+		}
+		if containsAnyFold(err.Error(), "does not exist", "not found") {
+			return true
+		}
+	}
+	return containsAnyFold(errMsg, "does not exist", "not found")
+}
+
 func (s *Server) removeHostedProxyForAccountClient(targetAcctID, targetClientID string, localOnly bool) (string, error) {
+	return s.removeHostedProxyForAccountClientWithForce(targetAcctID, targetClientID, localOnly, false)
+}
+
+func (s *Server) removeHostedProxyForAccountClientWithForce(targetAcctID, targetClientID string, localOnly, forceRemote bool) (string, error) {
 	s.hostedMu.Lock()
 	defer s.hostedMu.Unlock()
 	acctID := s.resolveHostedAccountID(targetAcctID)
+	targetClientID = strings.TrimSpace(targetClientID)
 	c := loadConf()
 	st := getHostedAccountState(c, acctID)
 	p, ok := findHostedProxyInState(st, targetClientID)
-	if !ok || p.ClientID == "" {
-		return acctID, errors.New("没有可由本工具删除的测试代理；其他现有代理不会被删除")
-	}
 	if localOnly {
+		if !ok || p.ClientID == "" {
+			return acctID, errors.New("没有可移除的本地代理记录")
+		}
 		if p.Owned && !p.Kept {
 			return acctID, errors.New("未保留的自建测试代理需先尝试远端释放，不能仅删除本地记录")
 		}
@@ -857,52 +926,96 @@ func (s *Server) removeHostedProxyForAccountClient(targetAcctID, targetClientID 
 			return nil
 		})
 	}
-	if !p.Owned {
-		return acctID, errors.New("没有可由本工具删除的测试代理；其他现有代理不会被删除")
+	if !ok || p.ClientID == "" {
+		if !forceRemote || targetClientID == "" {
+			return acctID, errors.New("没有可由本工具删除的测试代理；其他现有代理不会被删除")
+		}
+	} else {
+		if !p.Owned && !forceRemote {
+			return acctID, errors.New("没有可由本工具删除的测试代理；其他现有代理不会被删除")
+		}
+		if p.Kept && !forceRemote {
+			return acctID, errors.New("该候选已保留；筛选工具不会自动删除已保留线路，请使用「删除远端并移除」（forceRemote）或在官方面板管理（或仅移除本地记录）")
+		}
 	}
-	if p.Kept {
-		return acctID, errors.New("该候选已保留；筛选工具不会删除已保留线路，请在 URnetwork 官方面板单独管理（或仅移除本地记录）")
+	clientID := targetClientID
+	if ok && p.ClientID != "" {
+		clientID = p.ClientID
 	}
+	if clientID == "" {
+		return acctID, errors.New("缺少要删除的 clientId")
+	}
+
 	_, tok, err := s.hostedAccountTokenByID(acctID)
 	if err != nil {
 		return acctID, err
 	}
-	proxies, err := s.remoteHostedProxies(tok)
-	if err != nil {
-		return acctID, err
-	}
-	found := false
-	for _, item := range proxies {
-		if item.ClientID == p.ClientID {
-			found = true
-			break
+	proxies, proxiesErr := s.remoteHostedProxies(tok)
+	if proxiesErr == nil {
+		found := false
+		for _, item := range proxies {
+			if item.ClientID == clientID {
+				found = true
+				break
+			}
 		}
+		if !found {
+			if ok {
+				removeHostedProxyFromState(&st, clientID)
+				return acctID, updateConf(func(conf *savedConf) error {
+					migrateAccountsLocked(conf)
+					setHostedAccountState(conf, acctID, st)
+					return nil
+				})
+			}
+			return acctID, nil
+		}
+	} else {
+		s.note(fmt.Sprintf("[urnetd] 查询账号 %s /network/proxies 失败（%v），仍直接尝试 /network/remove-client (%s)", acctID, proxiesErr, clientID))
 	}
-	if !found {
-		removeHostedProxyFromState(&st, p.ClientID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var out struct {
+		Error hostedAPIError `json:"error"`
+	}
+	rmErr := hostedAPI(ctx, http.MethodPost, "/network/remove-client", tok, map[string]string{"client_id": clientID}, &out)
+	if rmErr != nil || out.Error.Message != "" {
+		if isRemoteClientMissingErr(rmErr, out.Error.Message) {
+			if ok {
+				removeHostedProxyFromState(&st, clientID)
+				return acctID, updateConf(func(conf *savedConf) error {
+					migrateAccountsLocked(conf)
+					setHostedAccountState(conf, acctID, st)
+					return nil
+				})
+			}
+			return acctID, nil
+		}
+		errDetail := out.Error.Message
+		if rmErr != nil {
+			errDetail = rmErr.Error()
+		}
+		if classifyError(rmErr) == errKindAuthInvalid || containsAnyFold(errDetail, "not authorized", "unauthorized", "401") {
+			if ok {
+				return acctID, fmt.Errorf("远端释放失败（%s）：当前账号凭据无权删除或已失效，未移除本地记录；请在「账号管理」更新凭据后重试，或使用「仅移除本地记录」", errDetail)
+			}
+			return acctID, fmt.Errorf("远端释放失败（%s）：当前账号凭据无权删除或已失效，请在「账号管理」更新凭据后重试", errDetail)
+		}
+		if proxiesErr != nil {
+			return acctID, fmt.Errorf("远端释放失败（/network/remove-client: %s；/network/proxies: %v）", errDetail, proxiesErr)
+		}
+		return acctID, errors.New(errDetail)
+	}
+	if ok {
+		removeHostedProxyFromState(&st, clientID)
 		return acctID, updateConf(func(conf *savedConf) error {
 			migrateAccountsLocked(conf)
 			setHostedAccountState(conf, acctID, st)
 			return nil
 		})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	var out struct {
-		Error hostedAPIError `json:"error"`
-	}
-	if err := hostedAPI(ctx, http.MethodPost, "/network/remove-client", tok, map[string]string{"client_id": p.ClientID}, &out); err != nil {
-		return acctID, err
-	}
-	if out.Error.Message != "" {
-		return acctID, errors.New(out.Error.Message)
-	}
-	removeHostedProxyFromState(&st, p.ClientID)
-	return acctID, updateConf(func(conf *savedConf) error {
-		migrateAccountsLocked(conf)
-		setHostedAccountState(conf, acctID, st)
-		return nil
-	})
+	return acctID, nil
 }
 
 func (s *Server) resolveHostedAccountID(targetAcctID string) string {
@@ -1237,12 +1350,162 @@ func (s *Server) handleHostedStatus(w http.ResponseWriter, r *http.Request) {
 		writeHostedJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	out, err := s.hostedStatusForAccountAndClient(r.URL.Query().Get("accountId"), r.URL.Query().Get("clientId"))
+	out, err := s.hostedStatusForAccountClientReveal(r.URL.Query().Get("accountId"), r.URL.Query().Get("clientId"), parseBoolQuery(r, "reveal"))
 	if err != nil {
 		writeHostedJSON(w, 502, map[string]string{"error": err.Error()})
 		return
 	}
 	writeHostedJSON(w, 200, out)
+}
+
+type hostedRemoteScanItem struct {
+	Order        int    `json:"-"`
+	AccountID    string `json:"accountId"`
+	AccountAlias string `json:"accountAlias"`
+	UserAuth     string `json:"userAuth,omitempty"`
+	UserAuthFull string `json:"userAuthFull,omitempty"`
+	NetworkID    string `json:"networkId,omitempty"`
+	UserID       string `json:"userId,omitempty"`
+	ClientID     string `json:"clientId"`
+	ProxyID      string `json:"proxyId,omitempty"`
+	Description  string `json:"description,omitempty"`
+	CreateTime   string `json:"createTime,omitempty"`
+	InLocal      bool   `json:"inLocal"`
+	Owned        bool   `json:"owned,omitempty"`
+	Kept         bool   `json:"kept,omitempty"`
+}
+
+type hostedRemoteScanErr struct {
+	Order        int    `json:"-"`
+	AccountID    string `json:"accountId"`
+	AccountAlias string `json:"accountAlias"`
+	Error        string `json:"error"`
+}
+
+func (s *Server) scanRemoteHostedProxies(ctx context.Context, targetAcctID string, reveal bool) map[string]any {
+	c := loadConf()
+	if migrateAccountsLocked(&c) {
+		_ = saveConf(c)
+	}
+	target := strings.TrimSpace(targetAcctID)
+	type scanAcct struct {
+		order int
+		acct  Account
+	}
+	var list []scanAcct
+	if len(c.Accounts) == 0 {
+		if target == "" || target == "default" {
+			list = append(list, scanAcct{order: 0, acct: Account{ID: "default", Alias: "默认账号"}})
+		}
+	} else {
+		accts := append([]Account(nil), c.Accounts...)
+		sort.SliceStable(accts, func(i, j int) bool {
+			if accts[i].Priority != accts[j].Priority {
+				return accts[i].Priority < accts[j].Priority
+			}
+			return accts[i].ID < accts[j].ID
+		})
+		for i, a := range accts {
+			if target != "" && a.ID != target && !strings.EqualFold(a.Alias, target) {
+				continue
+			}
+			list = append(list, scanAcct{order: i, acct: a})
+		}
+	}
+
+	scanCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	sem := make(chan struct{}, 4)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	items := make([]hostedRemoteScanItem, 0)
+	errs := make([]hostedRemoteScanErr, 0)
+
+	for _, sa := range list {
+		sa := sa
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-scanCtx.Done():
+				return
+			}
+			alias := sa.acct.Alias
+			if alias == "" {
+				alias = sa.acct.ID
+			}
+			_, tok, tokErr := s.hostedAccountTokenByID(sa.acct.ID)
+			if tokErr != nil {
+				mu.Lock()
+				errs = append(errs, hostedRemoteScanErr{Order: sa.order, AccountID: sa.acct.ID, AccountAlias: alias, Error: tokErr.Error()})
+				mu.Unlock()
+				return
+			}
+			proxies, remErr := s.remoteHostedProxiesCtx(scanCtx, tok)
+			if remErr != nil {
+				mu.Lock()
+				errs = append(errs, hostedRemoteScanErr{Order: sa.order, AccountID: sa.acct.ID, AccountAlias: alias, Error: remErr.Error()})
+				mu.Unlock()
+				return
+			}
+			st := getHostedAccountState(c, sa.acct.ID)
+			localMap := map[string]hostedProxyState{}
+			for _, lp := range allHostedProxies(st) {
+				if lp.ClientID != "" {
+					localMap[lp.ClientID] = lp
+				}
+			}
+			uaFull := ""
+			if reveal && strings.TrimSpace(sa.acct.UserAuth) != "" {
+				uaFull = strings.TrimSpace(sa.acct.UserAuth)
+			}
+			mu.Lock()
+			for _, rp := range proxies {
+				lp, inLocal := localMap[rp.ClientID]
+				items = append(items, hostedRemoteScanItem{
+					Order:        sa.order,
+					AccountID:    sa.acct.ID,
+					AccountAlias: alias,
+					UserAuth:     maskUserAuth(sa.acct.UserAuth),
+					UserAuthFull: uaFull,
+					NetworkID:    sa.acct.NetworkID,
+					UserID:       sa.acct.UserID,
+					ClientID:     rp.ClientID,
+					ProxyID:      rp.ProxyClient.ProxyID,
+					Description:  strings.TrimSpace(rp.Description),
+					CreateTime:   strings.TrimSpace(rp.CreateTime),
+					InLocal:      inLocal,
+					Owned:        lp.Owned,
+					Kept:         lp.Kept,
+				})
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].Order != items[j].Order {
+			return items[i].Order < items[j].Order
+		}
+		return items[i].ClientID < items[j].ClientID
+	})
+	sort.SliceStable(errs, func(i, j int) bool { return errs[i].Order < errs[j].Order })
+	return map[string]any{
+		"scannedAccounts": len(list),
+		"total":           len(items),
+		"items":           items,
+		"errors":          errs,
+	}
+}
+
+func (s *Server) handleHostedRemote(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeHostedJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeHostedJSON(w, http.StatusOK, s.scanRemoteHostedProxies(r.Context(), r.URL.Query().Get("accountId"), parseBoolQuery(r, "reveal")))
 }
 
 func (s *Server) handleHostedLocations(w http.ResponseWriter, r *http.Request) {
@@ -1325,9 +1588,10 @@ func (s *Server) handleHostedRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		AccountID string `json:"accountId"`
-		ClientID  string `json:"clientId"`
-		LocalOnly bool   `json:"localOnly"`
+		AccountID   string `json:"accountId"`
+		ClientID    string `json:"clientId"`
+		LocalOnly   bool   `json:"localOnly"`
+		ForceRemote bool   `json:"forceRemote"`
 	}
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
@@ -1335,7 +1599,7 @@ func (s *Server) handleHostedRemove(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	acctID, err := s.removeHostedProxyForAccountClient(body.AccountID, body.ClientID, body.LocalOnly)
+	acctID, err := s.removeHostedProxyForAccountClientWithForce(body.AccountID, body.ClientID, body.LocalOnly, body.ForceRemote)
 	if err != nil {
 		writeHostedJSON(w, 409, map[string]string{"error": err.Error()})
 		return

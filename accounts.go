@@ -274,6 +274,7 @@ type AccountSummary struct {
 	Finger              string                `json:"finger,omitempty"`
 	HasCred             bool                  `json:"hasCred"`
 	UserAuth            string                `json:"userAuth,omitempty"`
+	UserAuthFull        string                `json:"userAuthFull,omitempty"`
 	Hosted              *AccountHostedSummary `json:"hosted,omitempty"`
 }
 
@@ -446,6 +447,10 @@ func tokenHealthStatus(info *jwtInfo, curStatus string) string {
 }
 
 func buildAccountSummary(a Account, activeID string) AccountSummary {
+	return buildAccountSummaryWithReveal(a, activeID, false)
+}
+
+func buildAccountSummaryWithReveal(a Account, activeID string, reveal bool) AccountSummary {
 	sum := AccountSummary{
 		ID:                  a.ID,
 		Alias:               a.Alias,
@@ -463,6 +468,9 @@ func buildAccountSummary(a Account, activeID string) AccountSummary {
 		DaysLeft:            -1,
 		HasCred:             a.UserAuth != "" && a.Password != "",
 		UserAuth:            maskUserAuth(a.UserAuth),
+	}
+	if reveal && strings.TrimSpace(a.UserAuth) != "" {
+		sum.UserAuthFull = strings.TrimSpace(a.UserAuth)
 	}
 	cooldownExpired := !a.CooldownUntil.IsZero() && !time.Now().Before(a.CooldownUntil)
 	if !a.CooldownUntil.IsZero() && !cooldownExpired {
@@ -748,10 +756,11 @@ func (s *Server) shouldIgnoreAuthWatch() bool {
 // ---------- 可注入钩子（便于测试，不触网） ----------
 
 var (
-	authCodeLoginFn = loginWithAuthCode
-	passwordLoginFn = loginWithPassword
-	refreshJwtFn    = refreshJwt
-	directAPIPingFn = probeDirectURNetAPI
+	authCodeLoginFn        = loginWithAuthCode
+	passwordLoginFn        = loginWithPassword
+	refreshJwtFn           = refreshJwt
+	directAPIPingFn        = probeDirectURNetAPI
+	fetchNetworkUserEmailFn = fetchNetworkUserEmail
 )
 
 func probeDirectURNetAPI() error {
@@ -811,13 +820,17 @@ func buildAccountHostedSummary(st hostedAccountState) *AccountHostedSummary {
 }
 
 func (s *Server) listAccountSummaries() (string, AutoSwitchPolicy, []AccountSummary) {
+	return s.listAccountSummariesWithReveal(false)
+}
+
+func (s *Server) listAccountSummariesWithReveal(reveal bool) (string, AutoSwitchPolicy, []AccountSummary) {
 	c := loadConf()
 	if migrateAccountsLocked(&c) {
 		_ = saveConf(c)
 	}
 	out := make([]AccountSummary, 0, len(c.Accounts))
 	for _, a := range c.Accounts {
-		sum := buildAccountSummary(a, c.ActiveAccountID)
+		sum := buildAccountSummaryWithReveal(a, c.ActiveAccountID, reveal)
 		sum.Hosted = buildAccountHostedSummary(getHostedAccountState(c, a.ID))
 		out = append(out, sum)
 	}
@@ -876,6 +889,12 @@ func (s *Server) addOrUpdateAccount(mode, tokenOrCode, userAuth, password, alias
 	if err != nil {
 		return AccountSummary{}, err
 	}
+	resolvedUA := strings.TrimSpace(userAuth)
+	if srcKind != "password" && resolvedUA == "" {
+		if email, _ := fetchNetworkUserEmailFn(jwt); email != "" {
+			resolvedUA = email
+		}
+	}
 
 	now := time.Now().UTC()
 	var savedAcct Account
@@ -933,6 +952,8 @@ func (s *Server) addOrUpdateAccount(mode, tokenOrCode, userAuth, password, alias
 				}
 				acct.UserAuth = strings.TrimSpace(userAuth)
 				acct.Password = encPw
+			} else if srcKind != "password" && resolvedUA != "" && strings.TrimSpace(acct.UserAuth) == "" {
+				acct.UserAuth = resolvedUA
 			}
 			c.Accounts[idx] = acct
 			savedAcct = acct
@@ -978,6 +999,8 @@ func (s *Server) addOrUpdateAccount(mode, tokenOrCode, userAuth, password, alias
 				}
 				acct.UserAuth = strings.TrimSpace(userAuth)
 				acct.Password = encPw
+			} else if srcKind != "password" && resolvedUA != "" {
+				acct.UserAuth = resolvedUA
 			}
 			c.Accounts = append(c.Accounts, acct)
 			savedAcct = acct
@@ -1117,7 +1140,11 @@ func (s *Server) syncActiveCredentialFromAPI(mode, jwt, userAuth, password strin
 	return info, nil
 }
 
-func (s *Server) updateAccount(id string, alias *string, enabled *bool, priority *int, resetHealth bool) (AccountSummary, error) {
+func (s *Server) updateAccount(id string, alias *string, enabled *bool, priority *int, userAuth *string, resetHealth bool) (AccountSummary, error) {
+	return s.updateAccountWithReveal(id, alias, enabled, priority, userAuth, resetHealth, false)
+}
+
+func (s *Server) updateAccountWithReveal(id string, alias *string, enabled *bool, priority *int, userAuth *string, resetHealth, reveal bool) (AccountSummary, error) {
 	var updated Account
 	var activeID string
 	err := updateConf(func(c *savedConf) error {
@@ -1145,6 +1172,10 @@ func (s *Server) updateAccount(id string, alias *string, enabled *bool, priority
 		if priority != nil && *priority > 0 {
 			acct.Priority = *priority
 		}
+		if userAuth != nil {
+			// 仅更新账号/邮箱备注字段，绝不覆盖或篡改 Password 加密凭据
+			acct.UserAuth = strings.TrimSpace(*userAuth)
+		}
 		if resetHealth {
 			acct.CooldownUntil = time.Time{}
 			acct.ConsecutiveFailures = 0
@@ -1166,7 +1197,7 @@ func (s *Server) updateAccount(id string, alias *string, enabled *bool, priority
 	if err != nil {
 		return AccountSummary{}, err
 	}
-	return buildAccountSummary(updated, activeID), nil
+	return buildAccountSummaryWithReveal(updated, activeID, reveal), nil
 }
 
 func (s *Server) deleteAccount(target string) error {
@@ -1346,6 +1377,94 @@ func (s *Server) refreshAccountToken(acct *Account, conf savedConf, force bool) 
 	return true, nil
 }
 
+// fetchNetworkUserEmail 调用官方 GET /network/user 读取账号绑定的邮箱/UserAuth。
+// 若接口返回 404（如旧 mock 测试服务）或无邮箱信息，返回空字符串且不报错；
+// 若返回 401/403，返回带分类的 apiError 供调用方识别失效凭据。
+func fetchNetworkUserEmail(tok string) (string, error) {
+	if strings.TrimSpace(tok) == "" {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBaseURL()+"/network/user", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return "", classifyNetworkError(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusNotFound {
+		return "", nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := extractAPIErrorMessage(raw)
+		return "", classifyHTTPAPIError(resp.StatusCode, msg, false, false)
+	}
+	var out struct {
+		NetworkUser *struct {
+			UserAuth  string `json:"user_auth"`
+			UserAuths []struct {
+				UserAuth string `json:"user_auth"`
+			} `json:"user_auths"`
+			SsoAuths []struct {
+				UserAuth string `json:"user_auth"`
+			} `json:"sso_auths"`
+		} `json:"network_user"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || out.NetworkUser == nil {
+		return "", nil
+	}
+	var cands []string
+	cands = append(cands, out.NetworkUser.UserAuth)
+	for _, u := range out.NetworkUser.UserAuths {
+		cands = append(cands, u.UserAuth)
+	}
+	for _, s := range out.NetworkUser.SsoAuths {
+		cands = append(cands, s.UserAuth)
+	}
+	for _, c := range cands {
+		c = strings.TrimSpace(c)
+		if strings.Contains(c, "@") {
+			return c, nil
+		}
+	}
+	for _, c := range cands {
+		if c = strings.TrimSpace(c); c != "" {
+			return c, nil
+		}
+	}
+	return "", nil
+}
+
+func extractAPIErrorMessage(raw []byte) string {
+	var errWrap struct {
+		Message string `json:"message"`
+		Error   *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &errWrap) == nil {
+		if errWrap.Error != nil && strings.TrimSpace(errWrap.Error.Message) != "" {
+			return strings.TrimSpace(errWrap.Error.Message)
+		}
+		if strings.TrimSpace(errWrap.Message) != "" {
+			return strings.TrimSpace(errWrap.Message)
+		}
+	}
+	plain := strings.TrimSpace(string(raw))
+	if plain != "" && !strings.HasPrefix(plain, "<") {
+		if len(plain) > 200 {
+			plain = plain[:200]
+		}
+		return plain
+	}
+	return ""
+}
+
 // verifyAccountLive 调用轻量官方只读接口核验账号凭据在服务端是否仍有效。
 func verifyAccountLive(tok string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1370,14 +1489,20 @@ func verifyAccountLive(tok string) error {
 			} `json:"error"`
 		}
 		_ = json.Unmarshal(raw, &out)
-		msg := ""
+		msg := extractAPIErrorMessage(raw)
 		var cl, ur bool
 		if out.Error != nil {
-			msg = out.Error.Message
 			cl = out.Error.ClientLimitExceeded
 			ur = out.Error.UpgradeRequired
 		}
 		return classifyHTTPAPIError(resp.StatusCode, msg, cl, ur)
+	}
+	// /network/provider-locations 在 URnetwork 服务端允许匿名访问，进一步用需要鉴权的 /network/user 核验 JWT
+	if _, uerr := fetchNetworkUserEmailFn(tok); uerr != nil {
+		kind := classifyError(uerr)
+		if kind == errKindAuthInvalid || kind == errKindBanned {
+			return uerr
+		}
 	}
 	return nil
 }
@@ -1393,11 +1518,18 @@ func (s *Server) checkOneAccount(target string) (AccountSummary, error) {
 	acct := c.Accounts[idx]
 
 	_, rerr := s.refreshAccountToken(&acct, c, false)
+	var liveTok string
 	if rerr == nil {
 		if tok, err := readByJwt(acct.AuthStatePath); err == nil {
+			liveTok = tok
 			rerr = verifyAccountLiveFn(tok)
 		} else {
 			rerr = &apiError{Kind: errKindAuthInvalid, Message: err.Error(), Err: err}
+		}
+	}
+	if rerr == nil && liveTok != "" && strings.TrimSpace(acct.UserAuth) == "" {
+		if email, _ := fetchNetworkUserEmailFn(liveTok); email != "" {
+			acct.UserAuth = email
 		}
 	}
 
@@ -1437,12 +1569,60 @@ func (s *Server) checkOneAccount(target string) (AccountSummary, error) {
 		if i < 0 {
 			return fmt.Errorf("账号已被删除: %s", acct.ID)
 		}
+		if conf.Accounts[i].UserAuth != "" {
+			acct.UserAuth = conf.Accounts[i].UserAuth
+		}
 		conf.Accounts[i] = acct
 		return nil
 	}); err != nil {
 		return AccountSummary{}, err
 	}
 	return buildAccountSummary(acct, c.ActiveAccountID), nil
+}
+
+// syncMissingAccountEmails 在后台为缺少 UserAuth 的已有账号尝试从官方 /network/user 补全邮箱。
+func (s *Server) syncMissingAccountEmails() {
+	c := loadConf()
+	type target struct {
+		id   string
+		path string
+	}
+	var targets []target
+	for _, a := range c.Accounts {
+		if strings.TrimSpace(a.UserAuth) == "" && a.AuthStatePath != "" {
+			targets = append(targets, target{id: a.ID, path: a.AuthStatePath})
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	updates := map[string]string{}
+	for _, t := range targets {
+		tok, err := readByJwt(t.path)
+		if err != nil {
+			continue
+		}
+		info, derr := decodeJwt(tok)
+		if derr != nil || info.Expired {
+			continue
+		}
+		if email, _ := fetchNetworkUserEmailFn(tok); email != "" {
+			updates[t.id] = email
+		}
+	}
+	if len(updates) == 0 {
+		return
+	}
+	_ = updateConf(func(conf *savedConf) error {
+		for i := range conf.Accounts {
+			if strings.TrimSpace(conf.Accounts[i].UserAuth) == "" {
+				if email, ok := updates[conf.Accounts[i].ID]; ok {
+					conf.Accounts[i].UserAuth = email
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Server) checkAllAccounts() ([]AccountSummary, error) {
@@ -2176,10 +2356,19 @@ func writeAccountJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func parseBoolQuery(r *http.Request, key string) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	v := strings.TrimSpace(strings.ToLower(r.URL.Query().Get(key)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
+	reveal := parseBoolQuery(r, "reveal")
 	switch r.Method {
 	case http.MethodGet:
-		activeID, policy, list := s.listAccountSummaries()
+		activeID, policy, list := s.listAccountSummariesWithReveal(reveal)
 		writeAccountJSON(w, http.StatusOK, map[string]any{
 			"activeAccountId": activeID,
 			"policy":          policy,
@@ -2252,13 +2441,14 @@ func (s *Server) handleAccountItem(w http.ResponseWriter, r *http.Request) {
 			Alias       *string `json:"alias"`
 			Enabled     *bool   `json:"enabled"`
 			Priority    *int    `json:"priority"`
+			UserAuth    *string `json:"userAuth"`
 			ResetHealth bool    `json:"resetHealth"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeAccountJSON(w, http.StatusBadRequest, map[string]string{"error": "参数错误"})
 			return
 		}
-		sum, err := s.updateAccount(id, body.Alias, body.Enabled, body.Priority, body.ResetHealth)
+		sum, err := s.updateAccountWithReveal(id, body.Alias, body.Enabled, body.Priority, body.UserAuth, body.ResetHealth, parseBoolQuery(r, "reveal"))
 		if err != nil {
 			writeAccountJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return

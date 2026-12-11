@@ -126,7 +126,7 @@ func defaultBinPath() string {
 var authStateBroken string
 
 // appVersion 打在 release notes 和 banner 里，方便确认对方跑的是哪个版本
-const appVersion = "1.3.0"
+const appVersion = "1.3.1"
 
 var (
 	binPath    = env("URNET_BIN", defaultBinPath())
@@ -2002,6 +2002,12 @@ func serve() {
 		s.Switch(loadCountry())
 	}()
 
+	// 启动后后台为缺少 UserAuth 的既有账号按官方 /network/user 补全邮箱展示
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		s.syncMissingAccountEmails()
+	}()
+
 	// 预载地区列表，同时每 10 分钟自动刷新一次
 	go func() {
 		time.Sleep(2 * time.Second)
@@ -2126,6 +2132,7 @@ func serve() {
 	mux.HandleFunc("/api/accounts/policy", s.authWrap(s.handleAccountPolicy))
 	mux.HandleFunc("/api/accounts/", s.authWrap(s.handleAccountItem))
 	mux.HandleFunc("/api/hosted/status", s.authWrap(s.handleHostedStatus))
+	mux.HandleFunc("/api/hosted/remote", s.authWrap(s.handleHostedRemote))
 	mux.HandleFunc("/api/hosted/locations", s.authWrap(s.handleHostedLocations))
 	mux.HandleFunc("/api/hosted/providers", s.authWrap(s.handleHostedProviders))
 	mux.HandleFunc("/api/hosted/create", s.authWrap(s.handleHostedCreate))
@@ -2522,6 +2529,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
         <div class="kv"><span>账号托管代理占用</span><b id="hosted-count">读取中…</b></div>
         <div class="kv"><span>近一分钟创建次数</span><b id="hosted-rate">— / 5</b></div>
         <div class="kv"><span>本服务测试代理</span><b id="hosted-owned">无</b></div>
+        <div id="hosted-existing-box" style="display:none;margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#181a1f"></div>
         <div class="err" id="hosted-error"></div>
       </div>
       <div class="card" style="margin-top:14px">
@@ -2615,7 +2623,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <input id="hosted-scam" type="number" min="0" max="100" placeholder="Scamalytics 欺诈分" style="width:100%;margin-top:8px">
           <input id="hosted-flags" style="width:100%;margin-top:8px" placeholder="人工核验标记，需含 residential；记录 proxy/VPN/Tor/hosting/黑名单结果">
           <div class="row" style="margin-top:8px"><label class="chk"><input type="checkbox" id="hosted-residential">住宅</label><label class="chk"><input type="checkbox" id="hosted-proxy-flag">Proxy</label><label class="chk"><input type="checkbox" id="hosted-vpn-flag">VPN</label><label class="chk"><input type="checkbox" id="hosted-tor-flag">Tor</label><label class="chk"><input type="checkbox" id="hosted-hosting-flag">机房</label><label class="chk"><input type="checkbox" id="hosted-blacklist-flag">黑名单</label></div>
-          <div class="row" style="margin-top:8px"><a class="btn" id="hosted-ping-link" target="_blank" rel="noopener">打开 Ping0</a><a class="btn" id="hosted-scam-link" target="_blank" rel="noopener">打开 Scamalytics</a><button class="btn" id="hosted-save-reputation">保存检测记录</button><button class="btn p" id="hosted-keep">通过并保留</button><button class="btn d" id="hosted-remove">淘汰并删除本工具测试代理</button></div>
+          <div class="row" style="margin-top:8px"><a class="btn" id="hosted-ping-link" target="_blank" rel="noopener">打开 Ping0</a><a class="btn" id="hosted-scam-link" target="_blank" rel="noopener">打开 Scamalytics</a><button class="btn" id="hosted-save-reputation">保存检测记录</button><button class="btn p" id="hosted-keep">通过并保留</button><button class="btn d" id="hosted-remove">删除远端并移除</button><button class="btn" id="hosted-remove-local" style="display:none">仅移除本地记录</button></div>
           <div class="err" id="hosted-cand-error"></div>
           <div class="muted" style="margin-top:8px">只有点击「通过并保留」后，才能启用 Shadowrocket 扫码/一键导入以及 Clash Verge / FlClash 订阅推送和配置下载（含约 7.6 万条黑名单与去广告规则），不会自动切换当前节点。</div>
         </div>
@@ -2631,6 +2639,8 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <span class="chip ok" id="family-kept-chip">已保留 0</span>
           <span class="chip warn" id="family-pending-chip">待核验 0</span>
           <div class="right">
+            <label class="chk" style="font-size:12px"><input type="checkbox" id="family-reveal-email"><span>显示完整邮箱</span></label>
+            <button class="btn" id="family-scan-remote">扫描远端节点</button>
             <button class="btn" id="family-refresh">刷新</button>
             <button class="btn" id="family-export">导出 JSON</button>
             <button class="btn p" id="family-import-toggle">导入 JSON</button>
@@ -2639,7 +2649,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
         </div>
         <div class="muted" style="line-height:1.7;margin-bottom:10px">集中查看并管理所有账号已生成的家庭 / 住宅 IP 记录。所有操作均按目标账号与代理 ID 执行，无需切换当前主 SOCKS5 账号，也不会影响当前代理连接。</div>
         <div class="row">
-          <input id="family-q" placeholder="搜索账号别名、accountId、国家、出口 IP、城市、ISP 或 clientId">
+          <input id="family-q" placeholder="搜索账号别名、邮箱、accountId、networkId、国家、出口 IP、城市、ISP 或 clientId">
           <select id="family-filter" style="max-width:170px">
             <option value="all">全部状态</option>
             <option value="kept">仅已保留</option>
@@ -2667,6 +2677,16 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <span class="muted">将严格校验格式、国家代码、HTTPS 地址和风控字段，去重后原子保存至本地 0600 配置。</span>
         </div>
         <div class="err" id="family-import-msg"></div>
+      </div>
+
+      <div class="card" id="family-remote-box" style="display:none;margin-top:14px">
+        <div class="hd">
+          <span>URnetwork 远端节点实时扫描</span>
+          <span class="chip" id="family-remote-chip">0 条</span>
+          <button class="btn" id="family-remote-close" style="margin-left:auto;padding:5px 10px;font-size:12px">收起</button>
+        </div>
+        <div class="muted" style="margin-bottom:10px">直接查询账号池内各账号在 URnetwork 远端登记的托管代理（<code>/network/proxies</code>），可直接向远端发起释放（即使本地无记录或已保留）。</div>
+        <div id="family-remote-list" class="muted">尚未扫描</div>
       </div>
 
       <div id="family-detail-wrap" style="display:none;margin-top:14px">
@@ -2772,6 +2792,7 @@ details.howto img{display:block;width:100%;max-width:290px;border-radius:10px;
           <span>账号池</span>
           <span class="muted" id="acct-summary-count">0 个账号</span>
           <div class="right">
+            <label class="chk" style="font-size:12px"><input type="checkbox" id="acct-reveal-email"><span>显示完整邮箱</span></label>
             <button class="btn" id="acct-check-all">全部校验</button>
             <button class="btn" id="acct-refresh">刷新</button>
           </div>
@@ -2895,6 +2916,35 @@ function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'
 
 var TITLES={dash:'仪表盘',regions:'地区',node:'节点',hosted:'住宅出口',family:'家庭 IP',accounts:'账号管理',settings:'设置'};
 var ACCT={activeAccountId:'',policy:null,accounts:[]}, acctSwitching=false, lastActiveAcctKey='', lastActiveAcctId=null, currentViewName='dash';
+function isEmailRevealOn(){
+  try{ return localStorage.getItem('urnetdRevealEmail')!=='0'; }catch(e){ return true; }
+}
+function syncRevealEmailToggles(){
+  var on=isEmailRevealOn();
+  if($('acct-reveal-email')) $('acct-reveal-email').checked=on;
+  if($('family-reveal-email')) $('family-reveal-email').checked=on;
+}
+function displayAccountEmail(obj){
+  if(!obj) return '';
+  var masked=obj.userAuth||obj.accountUserAuth||'';
+  var full=obj.userAuthFull||obj.accountUserAuthFull||'';
+  return isEmailRevealOn() ? (full||masked) : masked;
+}
+function shortUUID(s){
+  s=String(s||'').trim();
+  if(!s) return '—';
+  if(s.length<=16) return s;
+  return s.slice(0,8)+'…'+s.slice(-6);
+}
+function setEmailReveal(on){
+  try{ localStorage.setItem('urnetdRevealEmail', on?'1':'0'); }catch(e){}
+  syncRevealEmailToggles();
+  loadAccounts();
+  familyRefresh();
+  hostedRefresh(true);
+  if(currentViewName==='family' && familySelected) openFamilyDetail(familySelected.accountId, familySelected.clientId, true);
+  if($('family-remote-box') && $('family-remote-box').style.display!=='none') scanFamilyRemote();
+}
 function mountHostedDetailCard(v){
   var card=$('hosted-current-card'), hSlot=$('hosted-detail-slot'), fSlot=$('family-detail-slot'), fWrap=$('family-detail-wrap');
   if(!card||!hSlot) return;
@@ -3281,6 +3331,11 @@ function hostedNormalizeManaged(src){
   return {
     accountId: src.accountId||'',
     accountAlias: src.accountAlias||src.accountId||'当前账号',
+    accountUserAuth: src.accountUserAuth||'',
+    accountUserAuthFull: src.accountUserAuthFull||'',
+    accountNetworkId: src.accountNetworkId||'',
+    accountUserId: src.accountUserId||'',
+    owned: !!p.owned,
     providerId: p.providerId||'',
     proxyId: p.proxyId||'',
     clientId: p.clientId||'',
@@ -3339,6 +3394,33 @@ function hostedDisplayCandidate(){
   }
   return null;
 }
+function renderHostedExistingBox(){
+  var box=$('hosted-existing-box');
+  if(!box) return;
+  var ex=(HOSTED&&HOSTED.existing)||[];
+  if(!ex.length){
+    box.style.display='none';
+    box.innerHTML='';
+    return;
+  }
+  box.style.display='block';
+  var html='<div class="hd" style="margin-bottom:6px"><span>远端活跃托管代理（/network/proxies）</span><span class="chip warn">共 '+ex.length+' 条</span></div>';
+  html+='<div style="display:grid;gap:8px">';
+  for(var i=0;i<ex.length;i++){
+    var item=ex[i];
+    var meta=[];
+    if(item.proxyId) meta.push('Proxy '+item.proxyId);
+    if(item.description) meta.push(item.description);
+    if(item.createTime) meta.push(item.createTime);
+    meta.push(item.inLocal?'已关联本地记录':'仅远端存在（本地无记录）');
+    html+='<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#14161a">';
+    html+='<div style="flex:1;min-width:220px"><div style="font-size:12.5px"><b>Client ID:</b> <code>'+esc(item.clientId)+'</code></div><div class="muted" style="font-size:11.5px">'+esc(meta.join(' · '))+'</div></div>';
+    html+='<button class="btn d" data-hosted-remote-del="'+esc(item.clientId)+'" style="padding:5px 10px;font-size:12px">删除远端节点</button>';
+    html+='</div>';
+  }
+  html+='</div>';
+  box.innerHTML=html;
+}
 function hostedReadiness(){
   mountHostedDetailCard(currentViewName);
   var p=hostedDisplayCandidate();
@@ -3349,9 +3431,12 @@ function hostedReadiness(){
   if(HOSTED && HOSTED.managed && HOSTED.managed.clientId){
     var m=HOSTED.managed;
     setText('hosted-owned',(m.kept?'已保留 · ':'测试中 · ')+m.country+' · client '+m.clientId);
+  }else if(HOSTED && HOSTED.existing && HOSTED.existing.length){
+    setText('hosted-owned','无本地记录（远端存在 '+HOSTED.existing.length+' 条，可在下方直接删除远端节点）');
   }else{
     setText('hosted-owned','无');
   }
+  renderHostedExistingBox();
   var multiRow=$('hosted-multi-proxy-row'), candSel=$('hosted-cand-sel');
   if(multiRow && candSel){
     var plist=(p&&!p.fromHunt&&p.proxies&&p.proxies.length>1)?p.proxies:[];
@@ -3379,7 +3464,9 @@ function hostedReadiness(){
   else if(srcStatus&&srcStatus.remoteMissing) hostedError('住宅出口本地记录已保留；远端暂未找到对应连接。',true);
   var activeId=(S&&S.activeAccountId)||'';
   var isCross=activeId && p.accountId && p.accountId!==activeId;
-  setText('hosted-cand-acct', (p.accountAlias||p.accountId||'—') + (p.accountId?' ('+p.accountId+')':'') + (isCross?' · 跨账号管理（未切主 SOCKS5）':''));
+  var candEmail=displayAccountEmail(p);
+  var candLabel=(p.accountAlias||p.accountId||'—') + (candEmail?' · '+candEmail:'') + (p.accountId?' ('+p.accountId+')':'') + (p.accountNetworkId?' · net '+shortUUID(p.accountNetworkId):'') + (isCross?' · 跨账号管理（未切主 SOCKS5）':'');
+  setText('hosted-cand-acct', candLabel);
   setText('hosted-provider-id',p.providerId||'—'); setText('hosted-proxy-id',p.proxyId||'—');
   setText('hosted-current',p.httpsProxyUrl||(p.fromHunt?'保留后点击“复制 HTTPS URL”或“下载 Clash 配置”获取（凭据仅存本机 0600 配置）':'接口未返回 HTTPS URL'));
   $('hosted-ping-link').href=p.checks&&p.checks.length?'https://ping0.cc/ip/'+encodeURIComponent(p.checks[0].ip):'https://ping0.cc/';
@@ -3392,6 +3479,16 @@ function hostedReadiness(){
     $('hosted-residential').checked=!!p.scamResidential; $('hosted-proxy-flag').checked=!!p.scamProxy; $('hosted-vpn-flag').checked=!!p.scamVpn; $('hosted-tor-flag').checked=!!p.scamTor; $('hosted-hosting-flag').checked=!!p.scamHosting; $('hosted-blacklist-flag').checked=!!p.scamBlacklist;
   }
   var keptEl=$('hosted-kept-chip'); if(keptEl) keptEl.style.display=p.kept?'inline-flex':'none';
+  var rmBtn=$('hosted-remove'), rmLocalBtn=$('hosted-remove-local');
+  if(rmBtn){
+    rmBtn.textContent=(p.kept || p.owned===false)?'删除远端并移除':'淘汰并删除远端';
+    rmBtn.disabled=!!(srcStatus && srcStatus.accountInPool===false);
+    rmBtn.title=(srcStatus && srcStatus.accountInPool===false)?'该账号不在当前账号池中，无法调用远端删除':'调用 URnetwork /network/remove-client 释放远端节点并移除本地记录';
+  }
+  if(rmLocalBtn){
+    var canLocal=(!p.fromHunt) && (!!p.kept || p.owned===false);
+    rmLocalBtn.style.display=canLocal?'inline-flex':'none';
+  }
   $('hosted-test-initial').disabled=!!p.fromHunt||(p.checks&&p.checks.length>0);
   $('hosted-test-delayed').disabled=!!p.fromHunt||!(p.checks&&p.checks.length===3);
   var qStr=hostedQueryForCand(p), qAnd=qStr?('&'+qStr.slice(1)):'';
@@ -3432,6 +3529,7 @@ async function hostedRefresh(keepMsg){
   var qs=[];
   if(acct) qs.push('accountId='+encodeURIComponent(acct));
   if(cid) qs.push('clientId='+encodeURIComponent(cid));
+  if(isEmailRevealOn()) qs.push('reveal=1');
   if(qs.length) u+='?'+qs.join('&');
   try{
     var data=await get(u);
@@ -3591,20 +3689,60 @@ on('hosted-keep','click',async function(){
   }catch(e){hostedError(e.message||'候选尚未通过门槛')}
 });
 on('hosted-remove','click',async function(){
-  if(!confirm('仅删除 urnetd 本工具创建的这条测试代理。此操作不可撤销，继续？'))return;
   var cand=hostedDisplayCandidate();
+  if(!cand||!cand.clientId) return;
+  var msg=cand.kept
+    ? ('⚠️ 该节点当前为「已保留」状态！\n确定向 URnetwork 远端发起删除（/network/remove-client）并移除本地记录吗？\n所属账号：'+(cand.accountAlias||cand.accountId)+'\nClient ID：'+cand.clientId+'\n\n释放后节点将立即失效且不可恢复，继续？')
+    : ('确定向 URnetwork 远端发起删除（/network/remove-client）并移除本地记录？\nClient ID：'+cand.clientId+'\n\n此操作不可撤销，继续？');
+  if(!confirm(msg))return;
   try{
-    var body={};
-    if(cand&&cand.accountId)body.accountId=cand.accountId;
-    if(cand&&cand.clientId)body.clientId=cand.clientId;
+    var body={forceRemote:true};
+    if(cand.accountId)body.accountId=cand.accountId;
+    if(cand.clientId)body.clientId=cand.clientId;
     var r=await post('/api/hosted/remove',body);
     if(r.error)throw new Error(r.error);
     lastHostedFormKey='';
     if(currentViewName==='family') closeFamilyDetail();
     hostedTargetClientId='';
     await Promise.all([hostedRefresh(true),huntRefresh(),loadAccounts(),familyRefresh()]);
-    hostedError('本工具创建的测试代理已删除。',true);
-  }catch(e){hostedError(e.message||'清理失败')}
+    hostedError('远端节点已释放，本地记录已移除。',true);
+  }catch(e){hostedError(e.message||'删除远端失败')}
+});
+on('hosted-remove-local','click',async function(){
+  var cand=hostedDisplayCandidate();
+  if(!cand||!cand.clientId) return;
+  if(!confirm('仅从本机配置移除该记录（不调用 URnetwork 远端释放，远端节点如仍存在将继续占用账号名额）。继续？')) return;
+  try{
+    var body={localOnly:true};
+    if(cand.accountId)body.accountId=cand.accountId;
+    if(cand.clientId)body.clientId=cand.clientId;
+    var r=await post('/api/hosted/remove',body);
+    if(r.error)throw new Error(r.error);
+    lastHostedFormKey='';
+    if(currentViewName==='family') closeFamilyDetail();
+    hostedTargetClientId='';
+    await Promise.all([hostedRefresh(true),huntRefresh(),loadAccounts(),familyRefresh()]);
+    hostedError('已仅移除本地记录。',true);
+  }catch(e){hostedError(e.message||'移除本地记录失败')}
+});
+on('hosted-existing-box','click',async function(e){
+  var b=e.target.closest('[data-hosted-remote-del]'); if(!b) return;
+  var cli=b.getAttribute('data-hosted-remote-del')||'';
+  var acct=(HOSTED&&HOSTED.accountId)||hostedEffectiveAccountId();
+  if(!cli) return;
+  if(!confirm('确定向 URnetwork 远端发起删除（/network/remove-client）释放该节点？\n所属账号：'+((HOSTED&&HOSTED.accountAlias)||acct)+'\nClient ID：'+cli+'\n\n若本机有关联记录也会一并移除，此操作不可撤销，继续？')) return;
+  b.disabled=true;
+  try{
+    var r=await post('/api/hosted/remove',{accountId:acct,clientId:cli,forceRemote:true});
+    if(r.error) throw new Error(r.error);
+    lastHostedFormKey='';
+    if(hostedTargetClientId===cli) hostedTargetClientId='';
+    await Promise.all([hostedRefresh(true),huntRefresh(),loadAccounts(),familyRefresh()]);
+    hostedError('远端节点 '+cli+' 已释放。',true);
+  }catch(err){
+    hostedError(err.message||'删除远端节点失败');
+    b.disabled=false;
+  }
 });
 function hostedQueryForCand(cand){
   var qs=[];
@@ -3867,8 +4005,10 @@ function paintAccountsList(){
     if(!a.enabled) html+='<span class="chip">已禁用自动池</span>';
     html+='<span class="muted" style="margin-left:auto">优先级 #'+esc(a.priority)+'</span>';
     html+='</div>';
+    var emailDisp=displayAccountEmail(a);
     html+='<div class="muted" style="line-height:1.7">';
-    html+='网络: '+esc(a.networkName||'—')+' · 来源: '+esc(a.source||'—')+(a.userAuth?' · 账号: '+esc(a.userAuth):'')+(a.finger?' · 指纹: '+esc(a.finger):'');
+    html+='网络: '+esc(a.networkName||'—')+' · 来源: '+esc(a.source||'—')+' · 邮箱: '+(emailDisp?('<b style="color:var(--text)">'+esc(emailDisp)+'</b>'):'<span class="muted">未填（点「编辑邮箱」补充）</span>')+(a.finger?' · 指纹: '+esc(a.finger):'');
+    html+='<br>Network ID: <code>'+esc(a.networkId||'—')+'</code> · User ID: <code>'+esc(a.userId||'—')+'</code>';
     html+='<br>有效期: '+(a.daysLeft>=0?(esc(a.daysLeft)+' 天 ('+esc(a.expiresAt||'')+')'):'未知')+(a.hasCred?' · 已存续期备用凭据':'')+(cdText?' · <span style="color:#f7c46b">'+esc(cdText)+'</span>':'');
     if(a.lastError) html+='<br><span style="color:#ff9d9d">最近错误'+(a.lastErrorCode?' ['+esc(a.lastErrorCode)+']':'')+': '+esc(a.lastError)+'</span>';
     if(a.hosted && a.hosted.hasProxy){
@@ -3895,6 +4035,7 @@ function paintAccountsList(){
     html+='<button class="btn" data-act="up" data-id="'+esc(a.id)+'" data-pr="'+esc(a.priority)+'"'+(i===0?' disabled':'')+'>上移</button>';
     html+='<button class="btn" data-act="down" data-id="'+esc(a.id)+'" data-pr="'+esc(a.priority)+'"'+(i===list.length-1?' disabled':'')+'>下移</button>';
     html+='<button class="btn" data-act="rename" data-id="'+esc(a.id)+'" data-al="'+esc(a.alias)+'">改别名</button>';
+    html+='<button class="btn" data-act="edit-email" data-id="'+esc(a.id)+'" data-al="'+esc(a.alias)+'" data-hc="'+(a.hasCred?'1':'0')+'">编辑邮箱</button>';
     if(a.status!=='healthy'||a.cooldownUntil||a.consecutiveFailures>0){
       html+='<button class="btn" data-act="reset" data-id="'+esc(a.id)+'">重置健康</button>';
     }
@@ -3906,7 +4047,7 @@ function paintAccountsList(){
 }
 async function loadAccounts(){
   try{
-    var r=await get('/api/accounts');
+    var r=await get('/api/accounts'+(isEmailRevealOn()?'?reveal=1':''));
     if(r && !r.error){ ACCT=r; paintTopAccount(); paintPolicy(); paintAccountsList(); paintHostedAccountSel(); }
   }catch(e){}
 }
@@ -3937,6 +4078,8 @@ function updateAcctModeBox(){
 on('acct-mode','change',updateAcctModeBox);
 on('top-acct-sel','change',function(){ switchAccountTo(this.value); });
 on('top-acct-manage','click',function(){ showView('accounts'); });
+on('acct-reveal-email','change',function(){ setEmailReveal(!!this.checked); });
+on('family-reveal-email','change',function(){ setEmailReveal(!!this.checked); });
 on('acct-refresh','click',loadAccounts);
 on('acct-add-btn','click',async function(){
   var b=this, m=$('acct-mode').value;
@@ -4048,6 +4191,37 @@ on('acct-list','click',async function(e){
     }catch(err){ setText('acct-list-err',err.message||'改名失败'); }
     return;
   }
+  if(act==='edit-email'){
+    var curAl=b.getAttribute('data-al')||id, hasCred=b.getAttribute('data-hc')==='1';
+    var curUa='';
+    try{
+      var fullList=ACCT&&ACCT.accounts||[];
+      for(var fi=0;fi<fullList.length;fi++){
+        if(fullList[fi].id===id && fullList[fi].userAuthFull!==undefined){ curUa=fullList[fi].userAuthFull||''; break; }
+      }
+      if(!curUa){
+        var rFull=await get('/api/accounts?reveal=1');
+        var fl=(rFull&&rFull.accounts)||[];
+        for(var fj=0;fj<fl.length;fj++){
+          if(fl[fj].id===id){ curUa=fl[fj].userAuthFull||''; break; }
+        }
+      }
+    }catch(errUa){}
+    var hint='为账号「'+curAl+'」补充或修改邮箱备注（留空确定即清空）：';
+    if(hasCred) hint='账号「'+curAl+'」已保存密码续期凭据，请填写有效登录邮箱（留空确定会清空账号备注）：';
+    var nextUa=prompt(hint, curUa);
+    if(nextUa===null) return;
+    nextUa=nextUa.trim();
+    if(hasCred && nextUa===''){
+      if(!confirm('该账号已保存密码续期凭据，清空邮箱/账号将停用密码自动续期 fallback，确定清空？')) return;
+    }
+    try{
+      var ru=await req('PATCH','/api/accounts/'+encodeURIComponent(id)+(isEmailRevealOn()?'?reveal=1':''),{userAuth:nextUa});
+      if(ru.error) throw new Error(ru.error);
+      await Promise.all([loadAccounts(), loadToken(), familyRefresh()]);
+    }catch(err){ setText('acct-list-err',err.message||'保存邮箱失败'); }
+    return;
+  }
   if(act==='reset'){
     try{
       var rrs=await req('PATCH','/api/accounts/'+encodeURIComponent(id),{resetHealth:true});
@@ -4098,6 +4272,7 @@ async function openFamilyDetail(acctId, clientId, keepScroll){
     var qs=[];
     if(acctId) qs.push('accountId='+encodeURIComponent(acctId));
     if(clientId) qs.push('clientId='+encodeURIComponent(clientId));
+    if(isEmailRevealOn()) qs.push('reveal=1');
     var data=await get('/api/hosted/status'+(qs.length?('?'+qs.join('&')):''));
     if(data.error) throw new Error(data.error);
     FAMILY_HOSTED=data;
@@ -4122,7 +4297,7 @@ function familyRenderList(){
     if(flt==='kept' && !it.kept) return false;
     if(flt==='pending' && it.kept) return false;
     if(!q) return true;
-    var hay=[it.accountAlias,it.accountId,it.networkName,it.country,it.exitIp,it.exitCountry,it.city,it.isp,it.clientId,it.proxyId].join(' ').toLowerCase();
+    var hay=[it.accountAlias,it.accountId,it.userAuth,it.userAuthFull,it.networkId,it.networkName,it.userId,it.country,it.exitIp,it.exitCountry,it.city,it.isp,it.clientId,it.proxyId].join(' ').toLowerCase();
     return hay.indexOf(q)>=0;
   });
   setText('family-list-count', items.length+' / '+all.length+' 条');
@@ -4151,16 +4326,19 @@ function familyRenderList(){
     if(it.scamScore!=null) scoreParts.push('Scam '+it.scamScore);
     if(it.scamFlags) scoreParts.push('标记: '+it.scamFlags);
     var createdStr=it.createdAt?new Date(it.createdAt).toLocaleString():'—';
+    var itEmail=displayAccountEmail(it);
     html+='<div style="background:#181a1f;border:1px solid '+(isSel?'rgba(59,130,246,.65)':'var(--line)')+';border-radius:12px;padding:12px">';
     html+='<div class="row" style="margin-bottom:6px">';
     html+='<b style="font-size:14px">'+esc(it.accountAlias||it.accountId)+'</b>';
+    if(itEmail) html+='<span class="chip" style="border-color:rgba(59,130,246,.4)">'+esc(itEmail)+'</span>';
     html+='<span class="muted">('+esc(it.accountId)+')</span>';
     html+=acctChip+stChip;
     if(!it.owned) html+='<span class="chip">导入记录</span>';
     html+='<span class="muted" style="margin-left:auto">'+esc(createdStr)+'</span>';
     html+='</div>';
     html+='<div class="muted" style="line-height:1.75">';
-    html+='出口信息: '+esc(locParts.join(' · ')||'尚未测速')+' · 测速 '+(it.passedChecks||0)+'/6'+(it.avgLatencyMs?(' · 平均 '+it.avgLatencyMs+' ms'):'');
+    html+='账号标识: Network '+esc(shortUUID(it.networkId))+(it.userId?(' · User '+esc(shortUUID(it.userId))):'')+(itEmail?(' · 邮箱 '+esc(itEmail)):'');
+    html+='<br>出口信息: '+esc(locParts.join(' · ')||'尚未测速')+' · 测速 '+(it.passedChecks||0)+'/6'+(it.avgLatencyMs?(' · 平均 '+it.avgLatencyMs+' ms'):'');
     html+='<br>Client ID: '+esc(it.clientId)+(it.proxyId?(' · Proxy ID: '+esc(it.proxyId)):'')+(it.maskedHttpsUrl?(' · 代理: '+esc(it.maskedHttpsUrl)):'');
     if(scoreParts.length) html+='<br>风控核验: '+esc(scoreParts.join(' · '));
     html+='</div>';
@@ -4170,19 +4348,21 @@ function familyRenderList(){
     html+='<button class="btn" data-fact="clash" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'"'+(it.kept?'':' disabled')+'>下载 Clash</button>';
     html+='<button class="btn" data-fact="flclash" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'"'+(it.kept?'':' disabled')+'>下载 FlClash</button>';
     html+='<button class="btn" data-fact="push-sr" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'"'+(it.kept?'':' disabled')+'>导入 Shadowrocket</button>';
-    if(it.owned && !it.kept){
-      html+='<button class="btn d" data-fact="remove-remote" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'" style="margin-left:auto">淘汰并删除</button>';
-    }else{
-      html+='<button class="btn d" data-fact="remove-local" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'" style="margin-left:auto">移除本地记录</button>';
+    html+='<span style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">';
+    if(!it.accountMissing){
+      html+='<button class="btn d" data-fact="remove-remote" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'" data-kept="'+(it.kept?'1':'0')+'" data-al="'+esc(it.accountAlias||it.accountId)+'">'+(it.kept||!it.owned?'删除远端并移除':'淘汰并删除远端')+'</button>';
     }
-    html+='</div></div>';
+    if(it.kept || !it.owned){
+      html+='<button class="btn" data-fact="remove-local" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'">仅移除本地记录</button>';
+    }
+    html+='</span></div></div>';
   }
   html+='</div>';
   setHTML('family-list', html);
 }
 async function familyRefresh(){
   try{
-    var r=await get('/api/hosted/family');
+    var r=await get('/api/hosted/family'+(isEmailRevealOn()?'?reveal=1':''));
     if(r.error) throw new Error(r.error);
     FAMILY=r;
     familyRenderList();
@@ -4190,6 +4370,67 @@ async function familyRefresh(){
     setFamilyMsg(e.message||'读取家庭 IP 列表失败', false);
   }
 }
+async function scanFamilyRemote(){
+  var box=$('family-remote-box'), listEl=$('family-remote-list'), btn=$('family-scan-remote');
+  if(!box || !listEl) return;
+  box.style.display='block';
+  listEl.textContent='正在并发查询账号池远端节点 (/network/proxies)…';
+  if(btn) btn.disabled=true;
+  try{
+    var r=await get('/api/hosted/remote'+(isEmailRevealOn()?'?reveal=1':''));
+    if(r.error) throw new Error(r.error);
+    var items=r.items||[], errs=r.errors||[];
+    setText('family-remote-chip', items.length+' 条'+(errs.length?(' · '+errs.length+' 异常'):''));
+    var html='';
+    if(!items.length){
+      html='<div class="muted">远端未返回任何托管代理（已扫描 '+(r.scannedAccounts||0)+' 个账号）。</div>';
+    }else{
+      html+='<div style="display:grid;gap:8px">';
+      for(var i=0;i<items.length;i++){
+        var it=items[i], em=displayAccountEmail(it);
+        html+='<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px;border:1px solid var(--line);border-radius:10px;background:#181a1f">';
+        html+='<div style="flex:1;min-width:240px">';
+        html+='<div><b>'+esc(it.accountAlias||it.accountId)+'</b>'+(em?' <span class="chip">'+esc(em)+'</span>':'')+(it.inLocal?' <span class="chip ok">已本地记录</span>':' <span class="chip warn">仅远端存在</span>')+(it.kept?' <span class="chip ok">已保留</span>':'')+'</div>';
+        html+='<div class="muted" style="font-size:12px;margin-top:4px">Client ID: <code>'+esc(it.clientId)+'</code>'+(it.proxyId?' · Proxy ID: <code>'+esc(it.proxyId)+'</code>':'')+(it.networkId?' · Network: <code>'+esc(shortUUID(it.networkId))+'</code>':'')+'</div>';
+        html+='</div>';
+        html+='<button class="btn d" data-fremote-del="1" data-acct="'+esc(it.accountId)+'" data-cli="'+esc(it.clientId)+'" data-al="'+esc(it.accountAlias||it.accountId)+'" data-kept="'+(it.kept?'1':'0')+'">删除远端节点</button>';
+        html+='</div>';
+      }
+      html+='</div>';
+    }
+    if(errs.length){
+      html+='<div style="margin-top:10px;font-size:12px;color:#ff9d9d"><b>部分账号远端查询失败：</b><br>';
+      for(var j=0;j<errs.length;j++){
+        html+=esc(errs[j].accountAlias||errs[j].accountId)+': '+esc(errs[j].error)+'<br>';
+      }
+      html+='</div>';
+    }
+    listEl.innerHTML=html;
+  }catch(e){
+    listEl.innerHTML='<span style="color:#ff9d9d">'+esc(e.message||'扫描远端节点失败')+'</span>';
+  }finally{
+    if(btn) btn.disabled=false;
+  }
+}
+on('family-scan-remote','click',scanFamilyRemote);
+on('family-remote-close','click',function(){ var b=$('family-remote-box'); if(b) b.style.display='none'; });
+on('family-remote-list','click',async function(e){
+  var b=e.target.closest('button[data-fremote-del]'); if(!b) return;
+  var acct=b.getAttribute('data-acct')||'', cli=b.getAttribute('data-cli')||'', al=b.getAttribute('data-al')||acct, kept=b.getAttribute('data-kept')==='1';
+  var msg=(kept?'⚠️ 该节点本地标记为「已保留」！\n':'')+'确定向 URnetwork 远端发起删除（/network/remove-client）释放该节点？\n所属账号：'+al+'\nClient ID：'+cli+'\n\n若本机有关联记录也会一并移除，此操作不可撤销，继续？';
+  if(!confirm(msg)) return;
+  b.disabled=true;
+  try{
+    var r=await post('/api/hosted/remove',{accountId:acct,clientId:cli,forceRemote:true});
+    if(r.error) throw new Error(r.error);
+    if(familySelected && familySelected.accountId===acct && familySelected.clientId===cli) closeFamilyDetail();
+    setFamilyMsg('远端节点 '+cli+' 已释放。', true);
+    await Promise.all([familyRefresh(), loadAccounts(), hostedRefresh(true), huntRefresh(), scanFamilyRemote()]);
+  }catch(err){
+    setFamilyMsg(err.message||'删除远端节点失败', false);
+    b.disabled=false;
+  }
+});
 on('family-refresh','click',function(){ setFamilyMsg('',true); familyRefresh(); });
 on('family-goto-hosted','click',function(){ showView('hosted'); });
 on('family-detail-close','click',closeFamilyDetail);
@@ -4287,16 +4528,22 @@ on('family-list','click',async function(e){
   }
   if(act==='remove-remote'||act==='remove-local'){
     var isLocal=act==='remove-local';
+    var isKept=b.getAttribute('data-kept')==='1', al=b.getAttribute('data-al')||acct;
     var warn=isLocal
-      ? '仅从本机记录中移除该家庭 IP（不会删除 URnetwork 远端代理）。继续？'
-      : '将淘汰并删除该未保留的测试代理（含远端释放）。此操作不可撤销，继续？';
+      ? '仅从本机记录中移除该家庭 IP（不会删除 URnetwork 远端代理，远端如仍存在将继续占用名额）。继续？'
+      : (isKept
+          ? ('⚠️ 该节点当前为「已保留」状态！\n确定向 URnetwork 远端发起删除（/network/remove-client）并移除本地记录吗？\n所属账号：'+al+'\nClient ID：'+cli+'\n\n释放后节点将立即失效且不可恢复，继续？')
+          : ('确定向 URnetwork 远端发起删除（/network/remove-client）并移除本地记录？\nClient ID：'+cli+'\n\n此操作不可撤销，继续？'));
     if(!confirm(warn)) return;
     try{
-      var rr=await post('/api/hosted/remove', {accountId:acct, clientId:cli, localOnly:isLocal});
+      var payload={accountId:acct, clientId:cli};
+      if(isLocal) payload.localOnly=true;
+      else payload.forceRemote=true;
+      var rr=await post('/api/hosted/remove', payload);
       if(rr.error) throw new Error(rr.error);
       if(familySelected && familySelected.accountId===acct && familySelected.clientId===cli) closeFamilyDetail();
       await Promise.all([familyRefresh(), loadAccounts(), hostedRefresh(true), huntRefresh()]);
-      setFamilyMsg(isLocal?'已移除本地记录。':'测试代理已淘汰并删除。', true);
+      setFamilyMsg(isLocal?'已移除本地记录。':'远端节点已释放，本地记录已移除。', true);
     }catch(err){ setFamilyMsg(err.message||'操作失败', false); }
   }
 });
@@ -4369,6 +4616,7 @@ for(var i=0;i<navs.length;i++){
   var hideGuide=false;
   try{ hideGuide=localStorage.getItem('urnetdGuide')==='0'; }catch(e){}
   if(hideGuide && $('guide')) $('guide').style.display='none';
+  syncRevealEmailToggles();
   var v='dash';
   try{ v=localStorage.getItem('urnetdView')||'dash'; }catch(e){}
   if(!TITLES[v]) v='dash';

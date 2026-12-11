@@ -57,6 +57,7 @@ func setupTestEnv(t *testing.T) (dir string, s *Server) {
 	origRefreshFn := refreshJwtFn
 	origPingFn := directAPIPingFn
 	origLiveFn := verifyAccountLiveFn
+	origUserEmailFn := fetchNetworkUserEmailFn
 	origProbeEndpoints := probeExitEndpoints
 	origProbeTransportFn := probeExitTransportFn
 
@@ -88,6 +89,7 @@ func setupTestEnv(t *testing.T) (dir string, s *Server) {
 		refreshJwtFn = origRefreshFn
 		directAPIPingFn = origPingFn
 		verifyAccountLiveFn = origLiveFn
+		fetchNetworkUserEmailFn = origUserEmailFn
 		probeExitEndpoints = origProbeEndpoints
 		probeExitTransportFn = origProbeTransportFn
 	})
@@ -1006,5 +1008,126 @@ func TestMaybeAutoSwitchKeepsRunningOnCooldownExhaustion(t *testing.T) {
 	s.mu.Unlock()
 	if runningAfterBan || !strings.Contains(lastErr, "熔断") {
 		t.Fatalf("expected circuit-breaker stop on Banned exhaustion, running=%v lastErr=%q", runningAfterBan, lastErr)
+	}
+}
+
+func TestAccountEmailSyncEditAndHasCredSafety(t *testing.T) {
+	_, s := setupTestEnv(t)
+	if err := setPassword("panel-pw-email"); err != nil {
+		t.Fatal(err)
+	}
+
+	jwtAuthCode := makeTestJWT("net-mrfang", "mrfang66", "user-mrfang", "", 20*24*time.Hour)
+	jwtPass := makeTestJWT("net-muse3", "muse003jie", "user-muse3", "", 20*24*time.Hour)
+
+	authCodeLoginFn = func(code string) (string, error) {
+		return jwtAuthCode, nil
+	}
+	passwordLoginFn = func(ua, pw string) (string, string, error) {
+		return jwtPass, "muse003jie", nil
+	}
+
+	userEndpoint401 := false
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch r.URL.Path {
+		case "/network/provider-locations":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"locations":[]}`))
+		case "/network/user":
+			if userEndpoint401 && tok == jwtAuthCode {
+				http.Error(w, "Not authorized.", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if tok == jwtAuthCode {
+				_, _ = w.Write([]byte(`{"network_user":{"user_id":"user-mrfang","auth_type":"google","user_auth":"mrfang@gmail.com","sso_auths":[{"auth_type":"google","user_auth":"mrfang@gmail.com"}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"network_user":{"user_id":"user-muse3","auth_type":"password","user_auth":"muse-003@justnow.uk"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+	t.Setenv("URNET_API_URL", api.URL)
+
+	// 1. auth_code 账号自动从 /network/user 同步邮箱，且不误置 HasCred=true
+	sumCode, err := s.addOrUpdateAccount("auth_code", "one-time", "", "", "mrfang66", 1, true, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumCode.HasCred {
+		t.Fatalf("auth_code account must have HasCred=false")
+	}
+	if sumCode.UserAuth != "mr***@gmail.com" {
+		t.Fatalf("expected masked userAuth mr***@gmail.com, got %q", sumCode.UserAuth)
+	}
+
+	// 2. GET /api/accounts 默认脱敏、?reveal=1 返回 userAuthFull
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/accounts", s.handleAccounts)
+	mux.HandleFunc("/api/accounts/", s.handleAccountItem)
+
+	recMasked := httptest.NewRecorder()
+	mux.ServeHTTP(recMasked, httptest.NewRequest(http.MethodGet, "/api/accounts", nil))
+	if recMasked.Code != 200 || strings.Contains(recMasked.Body.String(), "mrfang@gmail.com") {
+		t.Fatalf("GET /api/accounts should mask email by default, got %d %s", recMasked.Code, recMasked.Body.String())
+	}
+
+	recReveal := httptest.NewRecorder()
+	mux.ServeHTTP(recReveal, httptest.NewRequest(http.MethodGet, "/api/accounts?reveal=1", nil))
+	if recReveal.Code != 200 || !strings.Contains(recReveal.Body.String(), `"userAuthFull":"mrfang@gmail.com"`) {
+		t.Fatalf("GET /api/accounts?reveal=1 missing full email: %d %s", recReveal.Code, recReveal.Body.String())
+	}
+
+	// 3. PATCH /api/accounts/{id} 编辑与清空邮箱备注不破坏 HasCred=false
+	patchEmail := httptest.NewRequest(http.MethodPatch, "/api/accounts/"+sumCode.ID+"?reveal=1", strings.NewReader(`{"userAuth":"remark@example.com"}`))
+	recPatch := httptest.NewRecorder()
+	mux.ServeHTTP(recPatch, patchEmail)
+	if recPatch.Code != 200 || !strings.Contains(recPatch.Body.String(), `"userAuthFull":"remark@example.com"`) || !strings.Contains(recPatch.Body.String(), `"hasCred":false`) {
+		t.Fatalf("PATCH userAuth failed: %d %s", recPatch.Code, recPatch.Body.String())
+	}
+
+	patchClear := httptest.NewRequest(http.MethodPatch, "/api/accounts/"+sumCode.ID+"?reveal=1", strings.NewReader(`{"userAuth":""}`))
+	recClear := httptest.NewRecorder()
+	mux.ServeHTTP(recClear, patchClear)
+	if recClear.Code != 200 || strings.Contains(recClear.Body.String(), "remark@example.com") {
+		t.Fatalf("PATCH clear userAuth failed: %d %s", recClear.Code, recClear.Body.String())
+	}
+
+	// 4. password 账号编辑 alias / userAuth 不覆盖或破坏加密 Password 与 HasCred
+	sumPass, err := s.addOrUpdateAccount("password", "", "muse-003@justnow.uk", "pw-muse-123", "muse003jie", 2, true, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sumPass.HasCred {
+		t.Fatalf("expected HasCred=true for password account")
+	}
+	recPassAlias := httptest.NewRecorder()
+	mux.ServeHTTP(recPassAlias, httptest.NewRequest(http.MethodPatch, "/api/accounts/"+sumPass.ID, strings.NewReader(`{"alias":"muse003-renamed"}`)))
+	if recPassAlias.Code != 200 {
+		t.Fatalf("PATCH alias failed: %d", recPassAlias.Code)
+	}
+	recPassEmail := httptest.NewRecorder()
+	mux.ServeHTTP(recPassEmail, httptest.NewRequest(http.MethodPatch, "/api/accounts/"+sumPass.ID+"?reveal=1", strings.NewReader(`{"userAuth":"muse-003-alt@justnow.uk"}`)))
+	if recPassEmail.Code != 200 || !strings.Contains(recPassEmail.Body.String(), `"hasCred":true`) {
+		t.Fatalf("PATCH password account userAuth broke HasCred: %d %s", recPassEmail.Code, recPassEmail.Body.String())
+	}
+	confNow := loadConf()
+	pAcct := confNow.Accounts[findAccountIndex(confNow.Accounts, sumPass.ID)]
+	plain, decErr := decryptAccountPassword(pAcct.Password, confNow)
+	if decErr != nil || plain != "pw-muse-123" || pAcct.UserAuth != "muse-003-alt@justnow.uk" {
+		t.Fatalf("password credential corrupted after PATCH: plain=%q err=%v ua=%q", plain, decErr, pAcct.UserAuth)
+	}
+
+	// 5. /network/provider-locations 200 但 /network/user 返回纯文本 401 Not authorized. 时应判为 AuthInvalid
+	userEndpoint401 = true
+	checked, err := s.checkOneAccount(sumCode.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked.Status != acctStatusExpired || checked.LastErrorCode != errKindAuthInvalid || !strings.Contains(checked.LastError, "Not authorized.") {
+		t.Fatalf("expected AuthInvalid/expired from /network/user 401, got %+v", checked)
 	}
 }
